@@ -750,10 +750,11 @@ static void markMpuLost(uint32_t now) {
   lastMpuRetryMs = now;
   resetMotionFilter();
   emitAction("MPU6050_LOST");
+  if (movementEventActive) emitAction("CAREGIVER_SENSOR_FAULT_REQUEST");
   setLcdNotice("MPU OFFLINE");
 
   // Keep the movement event open: missing IMU samples cannot prove it calmed.
-  // The fault remains visible locally and cannot bypass the explicit ACK timer.
+  // A one-shot caregiver request reports lost monitoring during active movement.
 }
 
 static void updateAccelerometer(uint32_t now) {

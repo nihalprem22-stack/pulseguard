@@ -54,12 +54,13 @@ Returns the latest normalized telemetry. Fresh live data resembles:
   "freshness": "LIVE",
   "bridge_instance_id": "a1b2c3d4e5f6",
   "age_seconds": 0.1,
-  "hr": 72,
-  "bpm": 72,
-  "hr_status": "VALID",
-  "bpm_display_status": "LIVE",
+  "hr": 184,
+  "bpm": 184,
+  "hr_status": "SIMULATED",
+  "bpm_display_status": "SIMULATED",
   "bpm_display_age_ms": 0,
-  "hr_source": "LIVE",
+  "hr_source": "SIMULATED",
+  "simulation_active": true,
   "motion": 0.02,
   "peak": 0.04,
   "accel_x_mps2": 0.03,
@@ -71,7 +72,7 @@ Returns the latest normalized telemetry. Fresh live data resembles:
   "imu_temp_c": 29.4,
   "motion_source": "LIVE",
   "finger": true,
-  "pulse_ok": true,
+  "pulse_ok": false,
   "pulse_init_ok": true,
   "imu_ok": true,
   "lcd_ok": true,
@@ -98,7 +99,7 @@ No separate simulation switch is used. Connect HW-827 VCC to 3.3 V, GND to ESP32
 
 The one-shot automatic demo displays a deterministic, synthetic 182–205 BPM pattern as soon as finger contact is confirmed, then returns to baseline after the first alert starts. It does not loop or inject another high episode by itself. These values are generated test data, not a patient dataset or a medically representative seizure profile. High BPM must persist for five report windows, with above-threshold MPU movement detected in at least two of those windows, before an alert starts. The alert sounds a 2.2 kHz tone for six seconds and the LCD continuously prioritizes the `ACK MSG` or `ACK CALL` countdown. Pressing the physical GPIO27 button or sending `ACK` during that window stops the tone, returns the LCD to monitoring, cancels the pending caregiver action, and resets the 3-minute call cooldown. A button press that begins before the deadline is allowed to finish its 40 ms debounce before escalation. For five seconds after ACK, the LCD directly shows the restarted `CALL IN mm:ss` timer. If there is no acknowledgement after six seconds, the first event requests a caregiver message.
 
-The 3-minute call cooldown starts when the first event calms or when it is acknowledged. The LCD shows `CALL IN mm:ss` and then `CALL READY`. Only after the cooldown expires, start the second synthetic episode explicitly by sending `SIM_EVENT` over USB serial while finger contact is present. This second episode uses the same synchronized, varying synthetic high-BPM and movement rule. The high pattern continues for 60 seconds, long enough to remain visible through the alert and caregiver action, then transitions to recovery unless ACK stops it sooner. With no ACK during its six-second tone/countdown, the repeat escalation sends a caregiver SMS through the same message route as the first event; pressing the button cancels the pending message and resets the cooldown. The existing LCD labels are left unchanged. The `SIM_EVENT` command is rejected during cooldown or while another event/ACK is active. Movement alone cannot request a caregiver message. MPU disconnects are reported as a local sensor fault and do not send a caregiver message outside the ACK workflow. Telemetry exposes `sim_ack_timeout_ms`, `sim_repeat_window_ms`, and `sim_repeat_remaining_ms`. Legacy `DEMO_FAST` and `DEMO_5M` commands do not change these fixed timers. Simulated action events include `simulated: true`; real SMS text identifies the message as a simulated prototype test. Any configured voice provider must use a call flow that says this is a demo test; a provider's custom metadata field alone may not be spoken aloud.
+The 3-minute call cooldown starts when the first event calms or when it is acknowledged. The LCD shows `CALL IN mm:ss` and then `CALL READY`. Only after the cooldown expires, start the second synthetic episode explicitly by sending `SIM_EVENT` over USB serial while finger contact is present. This second episode uses the same synchronized, varying synthetic high-BPM and movement rule. The high pattern continues for 60 seconds, long enough to remain visible through the alert and caregiver action, then transitions to recovery unless ACK stops it sooner. With no ACK during its six-second tone/countdown, the repeat escalation sends a caregiver SMS through the same message route as the first event; pressing the button cancels the pending message and resets the cooldown. The existing LCD labels are left unchanged. The `SIM_EVENT` command is rejected during cooldown or while another event/ACK is active. Movement alone cannot request a caregiver message. If the MPU6050 is lost during an active movement event, the firmware keeps that event open and emits one `CAREGIVER_SENSOR_FAULT_REQUEST`; the bridge sends a specific caregiver text when notifications are enabled. An MPU fault outside active movement does not send that request. Telemetry exposes `sim_ack_timeout_ms`, `sim_repeat_window_ms`, and `sim_repeat_remaining_ms`. Legacy `DEMO_FAST` and `DEMO_5M` commands do not change these fixed timers. Simulated action events include `simulated: true`; real SMS text identifies the message as a simulated prototype test. Any configured voice provider must use a call flow that says this is a demo test; a provider's custom metadata field alone may not be spoken aloud.
 
 The sketch generates a 2.2 kHz tone on GPIO25 using the ESP32 Arduino tone API. Send `BEEP_TEST` in Serial Monitor to test the speaker for one second without triggering a caregiver action. A passive PC speaker needs a transistor/amplifier driver; do not connect a low-impedance speaker coil directly to GPIO25. For an 8 Ω speaker with the BC547, one conservative low-volume test wiring is GPIO25 through 1 kΩ to the base, emitter to common GND, collector to speaker negative, and speaker positive to 3.3 V through 47 Ω / 0.5 W. Use an audio driver module if that is too quiet; verify the speaker impedance before connecting it.
 
@@ -138,7 +139,7 @@ The request must be `Content-Type: application/json`, sent to `127.0.0.1`/`local
 
 For deterministic demo controls, the dashboard member can produce the same normalized field shape and pass it through the same chart/alert/timeline rendering path. For firmware-generated BPM, use `hr_source: "SIMULATED"`, `source: "LIVE"` for the USB telemetry transport, and the `simulation_active` and `finger` fields for availability. The bridge marks synthetic action events with `source: "SIMULATED"` and permits provider routing only for firmware caregiver-request actions; synthetic notification text identifies itself as a test.
 
-When the firmware loses the MPU6050 during an active movement event, it leaves the event open and reports the sensor fault locally; missing data is not treated as proof the event calmed. MPU loss does not send a separate caregiver message or bypass the six-second patient acknowledgement flow. The bridge does not create risk tiers or explanatory alert text. The dashboard derives and displays the prototype's transparent demo rules without claiming a medical conclusion.
+When the firmware loses the MPU6050 during an active movement event, it leaves the event open, reports the sensor fault locally, and makes one caregiver sensor-fault request; missing data is not treated as proof the event calmed. Sensor-fault notification is separate from simulated heart-rate escalation and is sent only for MPU loss during active movement. The bridge does not create risk tiers or explanatory alert text. The dashboard derives and displays the prototype's transparent demo rules without claiming a medical conclusion.
 
 ## Optional caregiver notification providers
 

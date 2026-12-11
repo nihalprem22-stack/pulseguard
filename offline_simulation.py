@@ -117,9 +117,20 @@ R["firmware_bpm_history_reset_is_not_recursive"] = (
     "clearCleanBpmHistory();" not in reset_body and
     "latestCleanBpm = 0;" in reset_body and "lastCleanBeatMs = 0;" in reset_body
 )
-R["firmware_imu_fault_does_not_bypass_patient_acknowledgement"] = (
-    "CAREGIVER_SENSOR_FAULT_REQUEST" not in firmware_source and
-    'setLcdNotice("MPU OFFLINE")' in firmware_source
+mpu_lost_start = firmware_source.find("static void markMpuLost(uint32_t now)")
+mpu_lost_end = firmware_source.find("static void updateAccelerometer", mpu_lost_start)
+mpu_lost_body = firmware_source[mpu_lost_start:mpu_lost_end]
+R["firmware_imu_fault_reports_active_movement_sensor_loss"] = (
+    "CAREGIVER_SENSOR_FAULT_REQUEST" in firmware_source and
+    'if (movementEventActive) emitAction("CAREGIVER_SENSOR_FAULT_REQUEST");' in firmware_source and
+    'setLcdNotice("MPU OFFLINE")' in firmware_source and
+    "movementEventActive = false;" not in mpu_lost_body
+)
+R["firmware_sensor_fault_request_is_guarded_and_one_shot"] = (
+    mpu_lost_start >= 0 and mpu_lost_end > mpu_lost_start and
+    "if (!mpuReady) return;" in mpu_lost_body and
+    mpu_lost_body.count('emitAction("CAREGIVER_SENSOR_FAULT_REQUEST")') == 1 and
+    'if (movementEventActive) emitAction("CAREGIVER_SENSOR_FAULT_REQUEST");' in mpu_lost_body
 )
 R["firmware_pulse_health_has_live_and_init_fields"] = (
     'Serial.print(",\\\"pulse_ok\\\":");\n  Serial.print("false");' in firmware_source and
@@ -470,7 +481,8 @@ checks = {
     "MPU samples are checked before motion processing": R["firmware_checks_full_accel_register_read"],
     "MPU uses raw Wire initialization and address fallback": R["firmware_raw_wire_mpu_init_supports_both_addresses"],
     "clean BPM history reset stays non-recursive": R["firmware_bpm_history_reset_is_not_recursive"],
-    "MPU loss reports offline status without bypassing the ACK flow": R["firmware_imu_fault_does_not_bypass_patient_acknowledgement"],
+    "MPU loss keeps the event open and reports the fault": R["firmware_imu_fault_reports_active_movement_sensor_loss"],
+    "MPU fault notification is one-shot and limited to active movement": R["firmware_sensor_fault_request_is_guarded_and_one_shot"],
     "pulse initialization and live signal are reported separately": R["firmware_pulse_health_has_live_and_init_fields"],
     "event workflow state remains visible during IMU loss": R["firmware_workflow_state_survives_imu_loss"],
     "late ACK cannot suppress an overdue caregiver message": R["firmware_ack_deadline_checked_before_ack_clear"],

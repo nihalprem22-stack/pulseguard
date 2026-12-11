@@ -43,11 +43,11 @@
 
 **Files:** Modify `PulseGuardSensors.ino`; add source-level regression checks in `offline_simulation.py` where hardware simulation is unavailable.
 
-- [x] Add failing checks for checked 14-byte MPU reads, movement-event sensor fault action, live pulse health, independent workflow state, deadline ACK behavior, LCD waiting wording, raw MPU initialization, and non-recursive BPM history reset.
+- [x] Add failing checks for checked 14-byte MPU reads, a one-shot caregiver sensor-fault request only during active movement, live pulse health, independent workflow state, deadline ACK behavior, LCD waiting wording, raw MPU initialization, and non-recursive BPM history reset.
 - [x] Run the regression checks and confirm expected failures.
 - [x] Replace `Adafruit_MPU6050::begin()` with raw I²C initialization at `0x68` / `0x69`, wake the device, and configure ±8 g, ±500 °/s, and the low-pass filter.
 - [x] Read all 14 bytes starting at `0x3B`; convert acceleration to m/s² and gyro to rad/s; treat incomplete or implausible/non-finite samples as MPU loss.
-- [x] On MPU loss during an active movement event, emit the sensor-fault action once, keep the movement event active, and do not start recovery/ACK timers until calm is later confirmed.
+- [x] On MPU loss during an active movement event, emit the sensor-fault caregiver request once, keep the movement event active, and do not start recovery/ACK timers until calm is later confirmed. Do not request a caregiver message for MPU loss outside an active movement event.
 - [x] Report pulse initialization separately from recent pulse availability; separate IMU health from workflow state.
 - [x] Ensure late ACK first triggers any overdue message, then records ACK.
 - [x] Make LCD status distinguish no recent beat from pulse-library initialization failure.
