@@ -69,6 +69,7 @@ class BridgeState:
         self._latest_received_at: str | None = None
         self._last_received_monotonic: float | None = None
         self._connected = False
+        self._session_has_telemetry = False
         self._serial_port: str | None = None
         self._parse_errors = 0
         self._last_reported_freshness: str | None = None
@@ -98,6 +99,8 @@ class BridgeState:
             changed = connected != self._connected or port != self._serial_port
             self._connected = connected
             self._serial_port = port if connected else (port or self._serial_port)
+            if connected and changed:
+                self._session_has_telemetry = False
             if changed:
                 status = "CONNECTED" if connected else "DISCONNECTED"
                 event: dict[str, Any] = {
@@ -157,6 +160,7 @@ class BridgeState:
             self._latest_telemetry = normalized
             self._latest_received_at = received_at
             self._last_received_monotonic = time.monotonic()
+            self._session_has_telemetry = True
             self._append_event_locked({"event_type": "telemetry", **normalized})
 
     def add_action(self, record: dict[str, Any]) -> dict[str, Any]:
@@ -193,7 +197,7 @@ class BridgeState:
             age = max(0.0, time.monotonic() - self._last_received_monotonic)
         if not self._connected:
             return "OFFLINE", age
-        if age is None:
+        if not self._session_has_telemetry or age is None:
             return "UNKNOWN", None
         if age >= self.stale_seconds:
             return "STALE", age

@@ -47,7 +47,7 @@ Notifications are disabled by default and require the user to opt in at runtime.
 - Serial JSON lines are read with a 16,384-byte cap; an oversized line is discarded through its newline and counted once.
 - A serial read/write error marks the device offline and triggers bounded reconnect attempts.
 - Serial reconnect or a backwards firmware clock starts a new device session for notification deduplication; clock resets are logged as `device_reset` events.
-- State becomes stale after three seconds without telemetry (configurable); current sensor values are nulled.
+- After each serial connection or reconnect, freshness remains `UNKNOWN` and current values are nulled until telemetry arrives on that connection. State becomes `STALE` after three seconds without telemetry (configurable); current sensor values are nulled.
 - Provider timeouts/failures create explicit notification events and do not stop serial telemetry.
 - API binds to `127.0.0.1` only; command input is restricted to `ACK`.
 - ACK POSTs require JSON, a loopback `Host`, and no `Origin`; rejected POSTs close the connection so unread body bytes cannot affect the next request.

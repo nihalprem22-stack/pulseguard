@@ -93,6 +93,13 @@ st, w = mk(stale=0.2); st.set_connection(True, "COMX"); st.add_telemetry(json.lo
 a = st.snapshot()["freshness"]; time.sleep(0.3); b = st.snapshot()
 st.set_connection(False, "COMX", "x"); c = st.snapshot()
 R["freshness_LIVE_STALE_OFFLINE"] = (a, b["freshness"], b["hr"], c["freshness"], c["hr"])
+sr, _ = mk(stale=3.0); sr.set_connection(True, "COMR"); sr.add_telemetry(json.loads(tel(1)))
+sr.set_connection(False, "COMR", "quick unplug")
+sr.set_connection(True, "COMR")
+d = sr.snapshot()
+R["reconnect_requires_new_telemetry"] = (d["freshness"], d["hr"])
+sr.add_telemetry(json.loads(tel(2)))
+R["telemetry_after_reconnect_restores_live"] = sr.snapshot()["freshness"]
 
 devs = [FakeSerial([tel(1), "bad", act(2, 7, "CAREGIVER_MESSAGE_REQUEST")], block=0.2), FakeSerial([tel(1)], block=0.2)]
 orig = devs[0].readline; fail = {"on": False}
@@ -158,6 +165,7 @@ checks = {
     "malformed records counted and bool heart rate nulled": R["malformed_parse_errors_expect_3"] == 3 and R["bool_hr_becomes_null"] is True,
     "oversized serial frame discarded and recovery succeeds": R["oversized_serial_line_counted"] and R["oversized_serial_line_discarded"] and R["valid_line_after_oversize"],
     "freshness and offline readings": R["freshness_LIVE_STALE_OFFLINE"] == ("LIVE", "STALE", None, "OFFLINE", None),
+    "reconnect hides pre-disconnect telemetry until a new sample": R["reconnect_requires_new_telemetry"] == ("UNKNOWN", None) and R["telemetry_after_reconnect_restores_live"] == "LIVE",
     "serial reconnect emits errors and accepts ACK": R["ack_after_reconnect"] is True and R["open_fail_events"] == ["Serial open failed (OSError)."] and R["connection_events"] == ["CONNECTED", "DISCONNECTED", "CONNECTED", "DISCONNECTED"],
     "HTTP ACK statuses and rejections": (R["ack_offline_503"], R["ack_ok_202"], R["text_plain_415"], R["origin_403"], R["bad_host_403"], R["other_command_400"], R["oversize_400"], R["nan_400"], R["ack_writes_expect_1"]) == (503, 202, 415, 403, 403, 400, 400, 400, 1),
     "rejected request closes cleanly": R["keepalive_after_error"] == (404, 200),
