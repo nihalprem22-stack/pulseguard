@@ -64,7 +64,6 @@
 - [x] Document that dashboard simulators should use the same shape with `source: "SIMULATED"` or `"REPLAY"`; the bridge itself reports actual serial input as `LIVE`.
 - [x] Document provider variables and the opt-in flag; describe Exotel acceptance as call request started/SMS accepted, not caregiver answered/SMS delivered. Include Telegram text fallback and no-provider `NOT_CONFIGURED` behavior.
 - [x] Add and run the supplied offline simulation with mocked hardware/providers and explicit pass/fail assertions.
-- [x] Require a fresh sample after serial reconnect before restoring `LIVE`; the simulation covers quick reconnect without new telemetry.
 - [x] Run `python -m py_compile pulseguard_bridge.py pulseguard_notifications.py`; output was empty and exit code was `0`.
 - [x] Read the final source and documentation against the design contract; no hardware or provider delivery verification was performed because no board or credentials are connected/configured.
 

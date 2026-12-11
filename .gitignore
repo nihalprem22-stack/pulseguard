@@ -1,5 +1,15 @@
+# Local credentials
+.env
+
+# Python cache
 __pycache__/
 *.py[cod]
-.env
 .venv/
 venv/
+
+# Arduino/ESP32 compile outputs and local verification staging
+.verify_compile/
+build/
+
+# Generated local test executable
+/pulse_signal_quality_sim.exe

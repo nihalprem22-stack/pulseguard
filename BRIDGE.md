@@ -1,6 +1,6 @@
 # PulseGuard laptop bridge
 
-The bridge connects the existing ESP32 sketch to the caregiver dashboard over USB serial. It serves a local HTTP API and keeps the firmware's field names, including `hr` (integer or `null`). It does not implement another movement/recovery/acknowledgement state machine; those timings remain in the sketch.
+The bridge connects the existing ESP32 sketch to the caregiver dashboard over USB serial. It serves a local HTTP API and keeps the firmware's field names, including `hr` (integer or `null`). It does not implement another movement/recovery/acknowledgement state machine; those timings remain in the sketch. MPU6050 communication uses raw Wire register reads, so the sketch does not require the Adafruit MPU6050 library.
 
 ## Setup on Windows
 
@@ -55,17 +55,32 @@ Returns the latest normalized telemetry. Fresh live data resembles:
   "bridge_instance_id": "a1b2c3d4e5f6",
   "age_seconds": 0.1,
   "hr": 72,
+  "bpm": 72,
   "hr_status": "VALID",
+  "bpm_display_status": "LIVE",
+  "bpm_display_age_ms": 0,
   "hr_source": "LIVE",
   "motion": 0.02,
   "peak": 0.04,
+  "accel_x_mps2": 0.03,
+  "accel_y_mps2": -0.01,
+  "accel_z_mps2": 9.79,
+  "gyro_x_rad_s": 0.001,
+  "gyro_y_rad_s": -0.002,
+  "gyro_z_rad_s": 0.000,
+  "imu_temp_c": 29.4,
   "motion_source": "LIVE",
   "finger": true,
   "pulse_ok": true,
+  "pulse_init_ok": true,
   "imu_ok": true,
   "lcd_ok": true,
   "motion_active": false,
   "ppg_raw": 512,
+  "ppg_min": 498,
+  "ppg_max": 526,
+  "ppg_span": 28,
+  "pulse_threshold": 550,
   "event_state": "IDLE",
   "device": {
     "connected": true,
@@ -77,7 +92,15 @@ Returns the latest normalized telemetry. Fresh live data resembles:
 }
 ```
 
-The response preserves other firmware fields too. `hr` stays `null` when the pulse is invalid, the finger/signal is unavailable, or motion makes it unreliable. `motion` and `peak` are `null` when the IMU is unavailable. Nonstandard or non-finite JSON numbers from the serial stream are rejected and counted as parse errors, keeping API responses valid JSON. Serial lines are capped at 16,384 bytes; oversized lines are discarded through their newline and counted once. After three seconds without telemetry, `freshness` becomes `STALE`; when the serial port closes it becomes `OFFLINE`. After a reconnect, freshness remains `UNKNOWN` and current sensor values stay null until the bridge receives a new telemetry sample from that connection. Current numeric readings and sensor-ready flags are nulled unless freshness is `LIVE`, so the dashboard cannot present old values as current. `source: "LIVE"` means the last record came from hardware; use `freshness` and each `*_source` field to decide whether a value is currently displayable. `bridge_instance_id` changes whenever the bridge process restarts.
+This prototype deliberately displays a deterministic, generated demo BPM instead of the HW-827's unstable measured BPM. The generated scenario is synthetic rule-driven test data; it is not a patient dataset, ML output, diagnosis, or a real heart-rate measurement. The HW-827's optical contact estimate controls whether the simulation is active: confirmed finger contact enables generated BPM, and confirmed contact loss returns the display to `000 BPM`. On the LCD, `HR*` marks synthetic BPM and `PLACE FINGER` means there is no confirmed contact. In the API, `source: "LIVE"` means ESP32 telemetry arrived over serial, while `hr_source: "SIMULATED"` means the BPM itself was generated. The dashboard must show this provenance. Without finger contact, `hr` is `null`, `bpm` is `0`, and `bpm_display_status` is `NO_FINGER`; do not interpret 0 as a measured physiological rate. `pulse_ok` remains false because the firmware no longer uses live beat estimates.
+
+No separate simulation switch is used. Connect HW-827 VCC to 3.3 V, GND to ESP32 GND, and signal to GPIO34. The firmware looks for a changing optical signal to confirm finger contact; it enables synthetic BPM only after two consecutive contact windows and disables it after two quiet windows. Add an external 100 kΩ pull-down from GPIO34 to GND so a disconnected signal settles low; classic ESP32 GPIO34 has no internal pull-down. Test the contact-detection range with your specific sensor because its analog signal varies with finger position and ambient light.
+
+The one-shot automatic demo displays a deterministic, synthetic 182–205 BPM pattern as soon as finger contact is confirmed, then returns to baseline after the first alert starts. It does not loop or inject another high episode by itself. These values are generated test data, not a patient dataset or a medically representative seizure profile. High BPM must persist for five report windows, with above-threshold MPU movement detected in at least two of those windows, before an alert starts. The alert sounds a 2.2 kHz tone for six seconds and the LCD continuously prioritizes the `ACK MSG` or `ACK CALL` countdown. Pressing the physical GPIO27 button or sending `ACK` during that window stops the tone, returns the LCD to monitoring, cancels the pending caregiver action, and resets the 3-minute call cooldown. A button press that begins before the deadline is allowed to finish its 40 ms debounce before escalation. For five seconds after ACK, the LCD directly shows the restarted `CALL IN mm:ss` timer. If there is no acknowledgement after six seconds, the first event requests a caregiver message.
+
+The 3-minute call cooldown starts when the first event calms or when it is acknowledged. The LCD shows `CALL IN mm:ss` and then `CALL READY`. Only after the cooldown expires, start the second synthetic episode explicitly by sending `SIM_EVENT` over USB serial while finger contact is present. This second episode uses the same synchronized, varying synthetic high-BPM and movement rule. The high pattern continues for 60 seconds, long enough to remain visible through the alert and caregiver action, then transitions to recovery unless ACK stops it sooner. With no ACK during its six-second tone/countdown, it requests a caregiver call; pressing the button cancels the pending call and resets the cooldown. The `SIM_EVENT` command is rejected during cooldown or while another event/ACK is active. Movement alone cannot request a caregiver message or call. MPU disconnects are reported as a local sensor fault and do not send a caregiver message outside the ACK workflow. Telemetry exposes `sim_ack_timeout_ms`, `sim_repeat_window_ms`, and `sim_repeat_remaining_ms`. Legacy `DEMO_FAST` and `DEMO_5M` commands do not change these fixed timers. Simulated action events include `simulated: true`; real SMS text identifies the message as a simulated prototype test. Any configured voice provider must use a call flow that says this is a demo test; a provider's custom metadata field alone may not be spoken aloud.
+
+The sketch generates a 2.2 kHz tone on GPIO25 using the ESP32 Arduino tone API. Send `BEEP_TEST` in Serial Monitor to test the speaker for one second without triggering a caregiver action. A passive PC speaker needs a transistor/amplifier driver; do not connect a low-impedance speaker coil directly to GPIO25. For an 8 Ω speaker with the BC547, one conservative low-volume test wiring is GPIO25 through 1 kΩ to the base, emitter to common GND, collector to speaker negative, and speaker positive to 3.3 V through 47 Ω / 0.5 W. Use an audio driver module if that is too quiet; verify the speaker impedance before connecting it.
 
 The default synthetic patient ID is `DEMO-001`; change it with `--patient-id`. The stale timeout can be changed with `--stale-after 3`.
 
@@ -113,9 +136,9 @@ The request must be `Content-Type: application/json`, sent to `127.0.0.1`/`local
 
 ## Shared live/simulated shape
 
-For deterministic demo controls, the dashboard member can produce the same normalized field shape and pass it through the same chart/alert/timeline rendering path. Mark generated rows `source: "SIMULATED"` or `source: "REPLAY"`; never label them `LIVE`. The bridge labels only physical serial input `LIVE`, and only live firmware caregiver-request actions can reach configured providers.
+For deterministic demo controls, the dashboard member can produce the same normalized field shape and pass it through the same chart/alert/timeline rendering path. For firmware-generated BPM, use `hr_source: "SIMULATED"`, `source: "LIVE"` for the USB telemetry transport, and the `simulation_active` and `finger` fields for availability. The bridge marks synthetic action events with `source: "SIMULATED"` and permits provider routing only for firmware caregiver-request actions; synthetic notification text identifies itself as a test.
 
-The bridge does not create risk tiers or explanatory alert text. The dashboard derives and displays the prototype's transparent demo rules without claiming a medical conclusion.
+When the firmware loses the MPU6050 during an active movement event, it leaves the event open and reports the sensor fault locally; missing data is not treated as proof the event calmed. MPU loss does not send a separate caregiver message or bypass the six-second patient acknowledgement flow. The bridge does not create risk tiers or explanatory alert text. The dashboard derives and displays the prototype's transparent demo rules without claiming a medical conclusion.
 
 ## Optional caregiver notification providers
 
@@ -133,7 +156,7 @@ If Exotel SMS is not configured, set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`
 
 If Exotel clearly rejects an SMS request (for example, a 4xx response or rejected SMS status), the bridge tries Telegram when it is configured. Timeouts and 5xx responses do not trigger Telegram fallback. It does not retry through Telegram after a timeout or server error because Exotel may have accepted the first request and a retry could duplicate the alert. The event feed records the outcome.
 
-All alert text says this is a prototype movement-pattern demo and not a diagnosis. Use a consenting recipient for any live test. Do not contact emergency services.
+Movement and sensor-fault alert text says this is a prototype and not a diagnosis. Use a consenting recipient for any live test. Do not contact emergency services.
 
 ## Current scope and hardware check
 

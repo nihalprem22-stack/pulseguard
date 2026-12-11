@@ -69,7 +69,6 @@ class BridgeState:
         self._latest_received_at: str | None = None
         self._last_received_monotonic: float | None = None
         self._connected = False
-        self._session_has_telemetry = False
         self._serial_port: str | None = None
         self._parse_errors = 0
         self._last_reported_freshness: str | None = None
@@ -99,8 +98,6 @@ class BridgeState:
             changed = connected != self._connected or port != self._serial_port
             self._connected = connected
             self._serial_port = port if connected else (port or self._serial_port)
-            if connected and changed:
-                self._session_has_telemetry = False
             if changed:
                 status = "CONNECTED" if connected else "DISCONNECTED"
                 event: dict[str, Any] = {
@@ -129,14 +126,67 @@ class BridgeState:
         pulse_ok = record.get("pulse_ok") is True
         imu_ok = record.get("imu_ok") is True
         raw_hr = record.get("hr")
-        hr_is_valid = isinstance(raw_hr, int) and not isinstance(raw_hr, bool) and 40 <= raw_hr <= 220 and pulse_ok and record.get("finger") is True
+        raw_bpm = record.get("bpm")
+        bpm_display_status = record.get("bpm_display_status")
+        bpm_display_age = record.get("bpm_display_age_ms")
+        simulation_active = record.get("simulation_active") is True
+        simulated_hr_valid = (
+            record.get("hr_source") == "SIMULATED"
+            and simulation_active
+            and record.get("finger") is True
+            and isinstance(raw_hr, int)
+            and not isinstance(raw_hr, bool)
+            and 40 <= raw_hr <= 220
+        )
+        hr_is_valid = simulated_hr_valid or (
+            isinstance(raw_hr, int)
+            and not isinstance(raw_hr, bool)
+            and 40 <= raw_hr <= 220
+            and pulse_ok
+            and imu_ok
+            and record.get("finger") is True
+            and record.get("motion_active") is False
+        )
         hr_value = int(raw_hr) if hr_is_valid else None
+        raw_hr_status = record.get("hr_status")
+        bpm_is_displayable = simulated_hr_valid or hr_is_valid or (
+            not imu_ok and raw_hr_status == "IMU_OFFLINE_UNVERIFIED"
+        )
+        bpm_hold_is_valid = (
+            bpm_display_status == "HOLD_LAST"
+            and record.get("finger") is True
+            and imu_ok
+            and record.get("motion_active") is False
+            and numeric(raw_bpm)
+            and 40 <= raw_bpm <= 220
+            and numeric(bpm_display_age)
+            and 0 <= bpm_display_age <= 8000
+        )
+        bpm_is_displayable = bpm_is_displayable or bpm_hold_is_valid
+        bpm_value = (
+            0 if raw_bpm == 0 and bpm_display_status == "NO_FINGER"
+            else
+            int(raw_bpm)
+            if simulated_hr_valid and isinstance(raw_bpm, int)
+            and not isinstance(raw_bpm, bool) and 40 <= raw_bpm <= 220
+            else
+            int(raw_bpm)
+            if isinstance(raw_bpm, int)
+            and not isinstance(raw_bpm, bool)
+            and 40 <= raw_bpm <= 220
+            and (pulse_ok or bpm_hold_is_valid)
+            and record.get("finger") is True
+            and bpm_is_displayable
+            else None
+        )
         raw_motion = record.get("motion")
         raw_peak = record.get("peak")
         motion_value = raw_motion if imu_ok and numeric(raw_motion) and raw_motion >= 0 else None
         peak_value = raw_peak if imu_ok and numeric(raw_peak) and raw_peak >= 0 else None
-        hr_status = "VALID" if hr_value is not None else (
-            "MOTION_ARTIFACT" if record.get("hr_status") == "MOTION_ARTIFACT" else "UNAVAILABLE"
+        source_hr_status = raw_hr_status
+        allowed_hr_statuses = {"MOTION_ARTIFACT", "IMU_OFFLINE_UNVERIFIED", "NO_RECENT_BEAT", "UNAVAILABLE", "NO_FINGER", "SIMULATED"}
+        hr_status = "SIMULATED" if simulated_hr_valid else "VALID" if hr_value is not None else (
+            source_hr_status if source_hr_status in allowed_hr_statuses else "UNAVAILABLE"
         )
 
         normalized = dict(record)
@@ -147,8 +197,19 @@ class BridgeState:
                 "source": "LIVE",
                 "freshness": "LIVE",
                 "hr": hr_value,
+                "bpm": bpm_value,
+                "bpm_display_status": (
+                    "SIMULATED" if simulated_hr_valid else
+                    "NO_FINGER" if bpm_display_status == "NO_FINGER" and raw_bpm == 0 else
+                    "LIVE" if hr_value is not None else
+                    "HOLD_LAST" if bpm_hold_is_valid else
+                    "UNVERIFIED" if bpm_value is not None and not imu_ok else
+                    "UNAVAILABLE"
+                ),
+                "bpm_display_age_ms": bpm_display_age if numeric(bpm_display_age) and bpm_display_age >= 0 else None,
                 "hr_status": hr_status,
-                "hr_source": "LIVE" if hr_value is not None else "UNAVAILABLE",
+                "hr_source": "SIMULATED" if simulated_hr_valid else "LIVE" if hr_value is not None else "UNAVAILABLE",
+                "simulation_active": simulation_active,
                 "motion": motion_value,
                 "peak": peak_value,
                 "motion_active": record.get("motion_active") if imu_ok else None,
@@ -160,13 +221,14 @@ class BridgeState:
             self._latest_telemetry = normalized
             self._latest_received_at = received_at
             self._last_received_monotonic = time.monotonic()
-            self._session_has_telemetry = True
             self._append_event_locked({"event_type": "telemetry", **normalized})
 
     def add_action(self, record: dict[str, Any]) -> dict[str, Any]:
+        simulated = record.get("simulated") is True
         event = {
             "event_type": "action",
-            "source": "LIVE",
+            "source": "SIMULATED" if simulated else "LIVE",
+            "simulated": simulated,
             "ts_ms": record.get("ts_ms"),
             "event_id": record.get("event_id"),
             "action": str(record.get("action", "UNKNOWN_ACTION")),
@@ -197,7 +259,7 @@ class BridgeState:
             age = max(0.0, time.monotonic() - self._last_received_monotonic)
         if not self._connected:
             return "OFFLINE", age
-        if not self._session_has_telemetry or age is None:
+        if age is None:
             return "UNKNOWN", None
         if age >= self.stale_seconds:
             return "STALE", age
@@ -236,6 +298,9 @@ class BridgeState:
                     "ts_ms": None,
                     "event_id": None,
                     "hr": None,
+                    "bpm": None,
+                    "bpm_display_status": "UNAVAILABLE",
+                    "bpm_display_age_ms": None,
                     "motion": None,
                     "peak": None,
                     "finger": None,
@@ -245,6 +310,9 @@ class BridgeState:
                     "motion_active": None,
                     "hr_status": "UNAVAILABLE",
                     "ppg_raw": None,
+                    "ppg_min": None,
+                    "ppg_max": None,
+                    "ppg_span": None,
                     "event_state": "DEVICE_OFFLINE" if freshness == "OFFLINE" else "UNKNOWN",
                     "source": "UNAVAILABLE",
                     "received_at": None,
@@ -253,10 +321,13 @@ class BridgeState:
                 }
 
             if freshness != "LIVE":
-                for field in ("hr", "motion", "peak", "finger", "pulse_ok", "imu_ok", "lcd_ok", "motion_active", "ppg_raw"):
+                for field in ("hr", "bpm", "motion", "peak", "finger", "pulse_ok", "imu_ok", "lcd_ok", "motion_active", "ppg_raw", "ppg_min", "ppg_max", "ppg_span"):
                     telemetry[field] = None
                 telemetry["hr_status"] = "STALE" if freshness == "STALE" else "UNAVAILABLE"
+                telemetry["bpm_display_status"] = "UNAVAILABLE"
+                telemetry["bpm_display_age_ms"] = None
                 telemetry["hr_source"] = "UNAVAILABLE"
+                telemetry["simulation_active"] = False
                 telemetry["motion_source"] = "UNAVAILABLE"
                 telemetry["event_state"] = "DEVICE_OFFLINE" if freshness == "OFFLINE" else freshness
 
@@ -387,7 +458,10 @@ class SerialWorker(threading.Thread):
         self.state.set_connection(False, self.port, detail)
 
     def write_command(self, command: str) -> bool:
-        if command not in {"ACK", "MSG_SENT", "MSG_FAILED", "CALL_SENT", "CALL_FAILED"}:
+        if command not in {
+            "ACK", "MSG_SENT", "MSG_FAILED", "CALL_SENT", "CALL_FAILED",
+            "MSG_OFFLINE", "CALL_OFFLINE",
+        }:
             return False
         try:
             with self._serial_lock:
@@ -467,7 +541,11 @@ class SerialWorker(threading.Thread):
 
     def _maybe_notify(self, event: dict[str, Any]) -> None:
         action = event.get("action")
-        if action not in {"CAREGIVER_MESSAGE_REQUEST", "CAREGIVER_CALL_REQUEST"}:
+        if action not in {
+            "CAREGIVER_MESSAGE_REQUEST",
+            "CAREGIVER_CALL_REQUEST",
+            "CAREGIVER_SENSOR_FAULT_REQUEST",
+        }:
             return
         event_id = event.get("event_id")
         key = (str(event_id), str(action))
@@ -476,15 +554,21 @@ class SerialWorker(threading.Thread):
                 return
             self._seen_actions.add(key)
         if self._notification_pool is not None:
-            self._notification_pool.submit(self._dispatch_notification, action, event_id)
+            self._notification_pool.submit(
+                self._dispatch_notification, action, event_id, event.get("simulated") is True
+            )
 
-    def _dispatch_notification(self, action: str, event_id: Any) -> None:
+    def _dispatch_notification(self, action: str, event_id: Any, simulated: bool = False) -> None:
         safe_event_id = event_id if isinstance(event_id, int) and not isinstance(event_id, bool) else 0
         try:
-            outcome = self.notifier.send(action, self.state.patient_id, safe_event_id)
+            outcome = self.notifier.send(action, self.state.patient_id, safe_event_id, simulated=simulated)
         except Exception as exc:
             LOG.error("Notification routing failed (%s).", type(exc).__name__)
-            command = "MSG_FAILED" if action == "CAREGIVER_MESSAGE_REQUEST" else "CALL_FAILED"
+            message_actions = {
+                "CAREGIVER_MESSAGE_REQUEST",
+                "CAREGIVER_SENSOR_FAULT_REQUEST",
+            }
+            command = "MSG_FAILED" if action in message_actions else "CALL_FAILED"
             written = self.write_command(command)
             self.state.add_notification(
                 action, event_id, "FAILED", None,
