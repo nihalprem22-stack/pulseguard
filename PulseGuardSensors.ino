@@ -319,12 +319,12 @@ static void emitSimulatedAction(const char *action) {
   simulatedActionContext = false;
 }
 
-static void requestSimulationCall() {
+static void requestSimulationRepeatMessage() {
   if (simulationCallRequested) return;
   simulationCallRequested = true;
   simulationCallPending = false;
   markSimulatedRepeatCallRequested(simulatedHrAlertState);
-  emitSimulatedAction("CAREGIVER_CALL_REQUEST");
+  emitSimulatedAction("CAREGIVER_MESSAGE_REQUEST");
   strncpy(caregiverStatus, "CALL REQUESTED", sizeof(caregiverStatus) - 1);
   caregiverStatus[sizeof(caregiverStatus) - 1] = '\0';
   setLcdNotice("CALL REQUESTED");
@@ -452,7 +452,7 @@ static void serviceSimulationEscalation(uint32_t now) {
   if (action == SimulatedEscalationAction::NONE) return;
   simulationAckPending = false;
   if (action == SimulatedEscalationAction::CALL) {
-    requestSimulationCall();
+    requestSimulationRepeatMessage();
   } else {
     simulationMessageRequested = true;
     emitSimulatedAction("CAREGIVER_MESSAGE_REQUEST");

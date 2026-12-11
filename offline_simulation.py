@@ -158,10 +158,9 @@ R["firmware_sends_message_at_sim_ack_deadline"] = (
     "simulatedEscalationAtDeadline(" in sim_ack_service_body and
     "SIM_ALERT_ACK_WINDOW_MS" in sim_ack_service_body and
     "if (action == SimulatedEscalationAction::CALL)" in sim_ack_service_body and
-    "} else {\n    simulationMessageRequested = true;" in sim_ack_service_body and
-    "CAREGIVER_MESSAGE_REQUEST" in sim_ack_service_body and
-    "SimulatedEscalationAction::CALL" in sim_ack_service_body and
-    "CAREGIVER_CALL_REQUEST" in firmware_source
+    "requestSimulationRepeatMessage();" in sim_ack_service_body and
+    'emitSimulatedAction("CAREGIVER_MESSAGE_REQUEST")' in firmware_source and
+    'emitSimulatedAction("CAREGIVER_CALL_REQUEST")' not in firmware_source
 )
 R["firmware_lcd_keeps_ack_countdown_visible_without_finger"] = (
     lcd_update_body.find("if (simulationAckPending)") >= 0 and
@@ -194,10 +193,11 @@ R["firmware_second_sim_event_requires_explicit_command_after_first_calms"] = (
     "!simulatedRepeatCooldownElapsed(simulatedHrAlertState, now" in firmware_source and
     "simulationTestEventActive = true" in firmware_source
 )
-R["firmware_repeat_call_requires_abnormal_movement_and_heart_rate"] = (
+R["firmware_repeat_event_routes_to_caregiver_sms"] = (
     "simulatedHrAlertState, simulatedBpm, movementArtifactNow(), now," in firmware_source and
     "simulationCallPending = transition.callRequested;" in firmware_source and
-    'emitSimulatedAction("CAREGIVER_CALL_REQUEST")' in firmware_source
+    'emitSimulatedAction("CAREGIVER_MESSAGE_REQUEST")' in firmware_source and
+    'emitSimulatedAction("CAREGIVER_CALL_REQUEST")' not in firmware_source
 )
 R["firmware_movement_alone_does_not_send_caregiver_call"] = (
     movement_start_body and
@@ -266,7 +266,8 @@ R["firmware_reads_fake_scenario_and_never_live_bpm"] = (
 )
 R["firmware_routes_synthetic_hr_abnormal_alerts"] = (
     "stepSimulatedHrAlert(" in firmware_source and
-    "CAREGIVER_CALL_REQUEST" in firmware_source and
+    'emitSimulatedAction("CAREGIVER_MESSAGE_REQUEST")' in firmware_source and
+    'emitSimulatedAction("CAREGIVER_CALL_REQUEST")' not in firmware_source and
     '"SIMULATED_HR_ALERT_STARTED"' in firmware_source and
     '"SIMULATED_HR_ALERT_CALMED"' in firmware_source and
     "serviceSimulationEscalation(now)" in firmware_source
@@ -480,7 +481,7 @@ checks = {
     "dashboard event state includes sim alert and ACK": R["firmware_exposes_current_simulated_event_state"],
     "LCD reports caregiver message and call results": R["firmware_lcd_reports_message_and_call_delivery_results"],
     "second simulated event is explicitly started after first calm": R["firmware_second_sim_event_requires_explicit_command_after_first_calms"],
-    "repeat call requires active movement and abnormal simulated HR": R["firmware_repeat_call_requires_abnormal_movement_and_heart_rate"],
+    "repeat event sends caregiver SMS after synchronized abnormal HR and movement": R["firmware_repeat_event_routes_to_caregiver_sms"],
     "movement alone cannot request a caregiver call": R["firmware_movement_alone_does_not_send_caregiver_call"],
     "patient acknowledgement stops buzzer": R["firmware_patient_ack_stops_buzzer"],
     "repeat event window is three minutes": R["firmware_repeat_window_is_three_minutes"],
