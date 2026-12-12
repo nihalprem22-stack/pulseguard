@@ -1,8 +1,8 @@
 """PulseGuard wearable prototype and caregiver dashboard.
 
-Educational prototype for sensing, displaying data, and sending a MOCK
-caregiver alert. NOT a medical device. Never diagnoses, treats, predicts, or
-prevents any condition, and never contacts real emergency services.
+Educational prototype for displaying ESP32 sensor/demo data and caregiver
+message status. NOT a medical device. Never diagnoses, treats, predicts, or
+prevents any condition, and never contacts emergency services.
 """
 
 from __future__ import annotations
@@ -15,12 +15,13 @@ import streamlit as st
 from streamlit.components.v1 import iframe as st_iframe
 
 from adapter import (
+    adapt_bridge_state,
     adapt_engine_record,
     detect_live_feed_row,
     fetch_bridge_events,
     fetch_bridge_state,
     load_engine_backend,
-    send_bridge_ack,
+    send_bridge_command,
 )
 from charts import format_ts_label
 from live_chart_component import publish_live_trend_data
@@ -33,11 +34,13 @@ MAX_TIMELINE_EVENTS = 60
 
 QUALITY_LABELS: dict[str, str] = {
     "GOOD": "Clear",
+    "SIMULATED": "Synthetic demo data",
     "MOTION_ARTIFACT": "Paused (movement)",
     "RECOVERING": "Settling",
     "POOR": "Weak signal",
     "UNAVAILABLE": "Unavailable",
     "UNKNOWN": "Unknown",
+    "NO_FINGER": "No finger contact",
 }
 
 EVENT_TYPE_LABELS: dict[str, str] = {
@@ -68,7 +71,19 @@ EVENT_TYPE_LABELS: dict[str, str] = {
     "BRIDGE_SENSOR_FAULT": "Motion Sensor Fault",
     "BRIDGE_NOTIFICATION": "Bridge Notification",
     "BRIDGE_ACK_QUEUED": "Check-In Sent to Device",
+    "SIM_EVENT_QUEUED": "Repeat Test Sent to Device",
     "BRIDGE_PATIENT_ACK": "Device Confirmed Check-In",
+    "DEVICE_MESSAGE_REQUESTED": "Caregiver Message Requested",
+    "DEVICE_MOVEMENT_EVENT_STARTED": "Movement Event Started",
+    "DEVICE_MOVEMENT_EVENT_CALMED": "Movement Event Calmed",
+    "DEVICE_SIMULATED_HR_ALERT_STARTED": "High-BPM Demo Event Started",
+    "DEVICE_SIMULATED_HR_ALERT_CALMED": "High-BPM Demo Event Calmed",
+    "DEVICE_WIFI_CONNECTED": "Device Wi-Fi Connected",
+    "DEVICE_WIFI_DISCONNECTED": "Device Wi-Fi Disconnected",
+    "TELEGRAM_REQUEST_ACCEPTED": "Telegram Accepted Request",
+    "TELEGRAM_FAILED": "Telegram Request Failed",
+    "TELEGRAM_DISABLED": "Telegram Notifications Disabled",
+    "TELEGRAM_NOT_CONFIGURED": "Telegram Not Configured",
 }
 
 
@@ -128,6 +143,7 @@ def _create_engine_and_reset(
     st.session_state["sim_ts"] = now
     st.session_state["history"] = []
     st.session_state["timeline_extra"] = []
+    st.session_state["bridge_timeline"] = []
     st.session_state["mock_preview"] = "Live / Device Feed"
     st.session_state["paused"] = False
     st.session_state["live_feed_active"] = False
@@ -136,6 +152,8 @@ def _create_engine_and_reset(
     st.session_state["bridge_instance_id"] = None
     st.session_state["bridge_after_seq"] = 0
     st.session_state["bridge_ack_pending"] = False
+    st.session_state["live_bridge_state"] = None
+    st.session_state["bridge_notification"] = None
 
     if simulation_enabled:
         _advance_one_tick()
@@ -161,9 +179,15 @@ def _append_timeline_entry(ts: float, ev_type: str, detail: str) -> None:
         st.session_state["timeline_extra"] = extra[-MAX_TIMELINE_EVENTS:]
 
 
+def _append_bridge_timeline_entry(ts: float, ev_type: str, detail: str) -> None:
+    entries: list[dict[str, Any]] = st.session_state.setdefault("bridge_timeline", [])
+    entries.append({"ts": ts, "type": ev_type, "detail": detail})
+    if len(entries) > MAX_TIMELINE_EVENTS:
+        st.session_state["bridge_timeline"] = entries[-MAX_TIMELINE_EVENTS:]
+
+
 def _poll_bridge_events_to_timeline(now: float) -> None:
-    """Sync non-telemetry events from pulseguard_bridge.py into the engine/timeline."""
-    engine = st.session_state["engine"]
+    """Copy device and Telegram events into the live dashboard timeline."""
     after_seq = int(st.session_state.get("bridge_after_seq", 0))
     ev_resp = fetch_bridge_events(after=after_seq, limit=150)
     if not ev_resp:
@@ -171,6 +195,9 @@ def _poll_bridge_events_to_timeline(now: float) -> None:
 
     inst_id = ev_resp.get("bridge_instance_id")
     prev_inst = st.session_state.get("bridge_instance_id")
+    if prev_inst is not None and inst_id != prev_inst:
+        st.session_state["bridge_timeline"] = []
+        st.session_state["bridge_notification"] = None
     if (prev_inst is not None and inst_id != prev_inst) or ev_resp.get("cursor_ahead") is True:
         st.session_state["bridge_after_seq"] = 0
         ev_resp = fetch_bridge_events(after=0, limit=150) or ev_resp
@@ -187,38 +214,47 @@ def _poll_bridge_events_to_timeline(now: float) -> None:
             action = str(ev.get("action") or "")
             if action == "PATIENT_ACK":
                 st.session_state["bridge_ack_pending"] = False
-                engine.acknowledge(now, st.session_state.get("caregiver_name", "Caregiver"))
-                _append_timeline_entry(now, "BRIDGE_PATIENT_ACK", "ESP32 confirmed caregiver check-in (PATIENT_ACK).")
+                _append_bridge_timeline_entry(now, "BRIDGE_PATIENT_ACK", "ESP32 confirmed caregiver check-in (PATIENT_ACK).")
             elif action == "CAREGIVER_SENSOR_FAULT_REQUEST":
-                _append_timeline_entry(now, "BRIDGE_SENSOR_FAULT", "Movement sensor lost during active event (CAREGIVER_SENSOR_FAULT_REQUEST).")
+                _append_bridge_timeline_entry(now, "BRIDGE_SENSOR_FAULT", "Movement sensor lost during active event (CAREGIVER_SENSOR_FAULT_REQUEST).")
             elif action in {"CAREGIVER_MESSAGE_REQUEST", "CAREGIVER_CALL_REQUEST"}:
-                _append_timeline_entry(now, "MOCK_CALL_REQUEST" if "CALL" in action else "MOCK_MESSAGE_REQUEST", f"Bridge action: {action}")
+                st.session_state["bridge_notification"] = {
+                    "action": action,
+                    "status": "REQUESTED",
+                    "provider": None,
+                    "detail": "The ESP32 requested a caregiver message; waiting for the provider result.",
+                    "simulated": ev.get("simulated") is True,
+                }
+                _append_bridge_timeline_entry(now, "DEVICE_MESSAGE_REQUESTED", f"ESP32 action: {action}")
+            elif action:
+                simulated = "synthetic " if ev.get("simulated") is True else ""
+                _append_bridge_timeline_entry(now, f"DEVICE_{action}", f"{simulated}ESP32 action: {action}")
         elif ev_type == "notification":
             action = str(ev.get("action") or "")
             status = str(ev.get("status") or "")
             detail = str(ev.get("detail") or f"{action}: {status}")
-            ch = "call" if "CALL" in action else "message"
-            if status == "REQUEST_ACCEPTED":
-                engine.notify_result(now, ch, True)
-            elif status == "FAILED":
-                engine.notify_result(now, ch, False)
-            _append_timeline_entry(now, "BRIDGE_NOTIFICATION", f"{detail} ({status})")
+            notification = dict(ev)
+            notification["status"] = status.upper()
+            st.session_state["bridge_notification"] = notification
+            status_key = status.upper().replace(" ", "_") or "UNKNOWN"
+            _append_bridge_timeline_entry(now, f"TELEGRAM_{status_key}", f"{detail} ({status})")
         elif ev_type == "connection":
             st_txt = str(ev.get("status") or "")
-            _append_timeline_entry(now, "DEVICE_DETECTED" if st_txt == "CONNECTED" else "DEVICE_LOST", f"Serial device {st_txt.lower()} ({ev.get('port') or 'COM'}).")
+            _append_bridge_timeline_entry(now, "DEVICE_DETECTED" if st_txt == "CONNECTED" else "DEVICE_LOST", f"Serial device {st_txt.lower()} ({ev.get('port') or 'COM'}).")
         elif ev_type == "data_quality":
-            _append_timeline_entry(now, "ADAPTER_WARNING" if ev.get("status") in {"STALE", "OFFLINE"} else "DEVICE_RECONNECTED", str(ev.get("detail") or ev.get("status")))
+            _append_bridge_timeline_entry(now, "ADAPTER_WARNING" if ev.get("status") in {"STALE", "OFFLINE"} else "DEVICE_RECONNECTED", str(ev.get("detail") or ev.get("status")))
         elif ev_type in {"parse_error", "connection_error"}:
-            _append_timeline_entry(now, "ADAPTER_WARNING", str(ev.get("detail") or ev_type))
+            _append_bridge_timeline_entry(now, "ADAPTER_WARNING", str(ev.get("detail") or ev_type))
 
 
 def _advance_one_tick(custom_raw_row: Any = None, inject_custom: bool = False) -> None:
-    """Advance bridge HTTP feed, file feed, or authorized simulation by 1s."""
+    """Poll live bridge state or advance the non-live dashboard simulator."""
     engine = st.session_state["engine"]
     runner: ScenarioRunner = st.session_state["runner"]
     scenario_id: str = st.session_state["scenario_id"]
     now = float(st.session_state["sim_ts"]) + 1.0
     st.session_state["sim_ts"] = now
+    live_snapshot: dict[str, Any] | None = None
 
     if inject_custom:
         raw_row = custom_raw_row
@@ -232,16 +268,17 @@ def _advance_one_tick(custom_raw_row: Any = None, inject_custom: bool = False) -
 
         if bridge_ok and bridge_state is not None:
             if not was_bridge:
-                _append_timeline_entry(now, "BRIDGE_CONNECTED", "Connected to local pulseguard_bridge.py (127.0.0.1:8765).")
+                _append_bridge_timeline_entry(now, "BRIDGE_CONNECTED", "Connected to local pulseguard_bridge.py (127.0.0.1:8765).")
             _poll_bridge_events_to_timeline(now)
             st.session_state["live_feed_active"] = True
+            live_snapshot = bridge_state
             raw_row = bridge_state
             default_source = "LIVE"
             is_fresh = str(bridge_state.get("freshness") or "").upper() == "LIVE"
             should_plot = is_fresh or (len(st.session_state.get("history", [])) > 0)
         else:
             if was_bridge:
-                _append_timeline_entry(now, "BRIDGE_DISCONNECTED", "Bridge API (127.0.0.1:8765) stopped responding.")
+                _append_bridge_timeline_entry(now, "BRIDGE_DISCONNECTED", "Bridge API (127.0.0.1:8765) stopped responding.")
             # 2. Fall back to optional local live_feed.jsonl
             prev_lines = int(st.session_state.get("live_feed_lines", 0))
             live_detected, live_row, new_lines = detect_live_feed_row(last_line_count=prev_lines)
@@ -268,6 +305,31 @@ def _advance_one_tick(custom_raw_row: Any = None, inject_custom: bool = False) -
                 default_source = "OFFLINE"
                 should_plot = False
 
+    if live_snapshot is not None:
+        # The firmware already makes alert decisions. Do not run the demo
+        # engine on live telemetry or generate duplicate mock escalations.
+        st.session_state["live_bridge_state"] = live_snapshot
+        live_view = adapt_bridge_state(
+            live_snapshot,
+            notification=st.session_state.get("bridge_notification"),
+            now=time.time(),
+        )
+        history: list[dict[str, Any]] = st.session_state.setdefault("history", [])
+        history.append(
+            {
+                "ts": live_view["ts"],
+                "hr": live_view["hr"]["value"],
+                "baseline": None,
+                "motion": live_view["motion"]["value"],
+                "motion_active": live_view["motion"]["active"],
+                "alert_state": live_view["alert"]["state"],
+            }
+        )
+        if len(history) > MAX_HISTORY_POINTS:
+            st.session_state["history"] = history[-MAX_HISTORY_POINTS:]
+        return
+
+    st.session_state["live_bridge_state"] = None
     record, issues, actions = step_engine_with_row(
         engine, now, raw_row, default_source=default_source
     )
@@ -316,6 +378,12 @@ def _render_topbar(view: dict[str, Any], is_waiting: bool) -> None:
     if is_waiting:
         status_pill = _badge_html("Awaiting sensor", "◷", "#F1F5F9", "#334155")
         age_text = "No readings yet"
+    elif view.get("live_bridge") and dev.get("freshness") == "STALE":
+        status_pill = _badge_html("TELEMETRY STALE", "!", "#FEE2E2", "#7F1D1D")
+        age_text = f"Last reading {dev['age_label']}"
+    elif view.get("live_bridge") and dev.get("freshness") == "UNKNOWN":
+        status_pill = _badge_html("Waiting for ESP32 data", "◷", "#F1F5F9", "#334155")
+        age_text = "Bridge is running"
     elif dev["connected"] is True:
         status_pill = _badge_html(f"CONNECTED • {view['mode']}", "●", "#CCFBF1", "#045C56")
         age_text = f"Updated {dev['age_label']}"
@@ -356,6 +424,26 @@ def _render_topbar(view: dict[str, Any], is_waiting: bool) -> None:
 
 def _next_step_text(view: dict[str, Any]) -> str:
     state = view["alert"]["state"]
+    if view.get("live_bridge"):
+        if state == "STABLE":
+            return "Showing ESP32 telemetry and its event state."
+        if state == "MOVEMENT":
+            return "The ESP32 reports active movement."
+        if state == "PENDING_ACK":
+            return "The ESP32 acknowledgement window is active; countdown is shown on the LCD."
+        if state == "MESSAGE_REQUESTED":
+            return "The ESP32 requested a caregiver message; Telegram status appears below."
+        if state == "ACKNOWLEDGED":
+            return "The ESP32 reports that the event was acknowledged."
+        if state == "REPEAT_WINDOW":
+            return "The ESP32 repeat-message window is counting down."
+        if state == "REPEAT_READY":
+            return "The ESP32 reports that the repeat-message window is ready."
+        if state == "SENSOR_FAULT":
+            return "Check the IMU connection; movement data is unavailable."
+        if state == "OFFLINE":
+            return "Telemetry is stale or offline; no current sensor values are shown."
+        return f"ESP32 event state: {view.get('event_state', 'UNKNOWN')}."
     if state == "STABLE":
         return "Everything looks calm. No action needed."
     if state == "MOVEMENT":
@@ -385,6 +473,36 @@ def _tier_label(tier: str) -> str:
         "OFFLINE": "Connection Lost",
     }
     return mapping.get(tier.upper(), "")
+
+
+def _live_notification_summary(view: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    notification = view.get("notification") if isinstance(view.get("notification"), dict) else {}
+    status = str(notification.get("status") or "NONE").upper()
+    mode = str(view.get("notification_mode") or "UNKNOWN").upper()
+    provider = str(notification.get("provider") or "notification provider")
+    provider_label = {
+        "TELEGRAM": "Telegram",
+        "EXOTEL_SMS": "Exotel SMS",
+        "EXOTEL_VOICE": "Exotel voice",
+    }.get(provider.upper(), provider)
+
+    if status == "REQUEST_ACCEPTED":
+        return (
+            f"Accepted by {provider_label}",
+            "Request accepted",
+            str(notification.get("detail") or f"{provider_label} accepted the request; recipient delivery is not confirmed."),
+            "#DCFCE7",
+            "#14532D",
+        )
+    if status == "REQUESTED":
+        return ("Sending to Telegram", "Request pending", str(notification.get("detail") or "Waiting for Telegram response."), "#FEF3C7", "#78350F")
+    if status == "FAILED":
+        return (f"{provider_label} request failed", "Failed", str(notification.get("detail") or "The notification provider rejected or did not accept the request."), "#FEE2E2", "#7F1D1D")
+    if status in {"DISABLED", "NOT_CONFIGURED"} or mode == "DISABLED":
+        return ("Telegram notifications disabled", "Disabled", str(notification.get("detail") or "Configure Telegram credentials and start the bridge with --enable-notifications."), "#F1F5F9", "#475569")
+    if mode == "ENABLED":
+        return ("No message requested", "Notifications enabled", "Bridge notification requests are enabled; provider credentials are checked when an alert is requested.", "#E0F2FE", "#0C4A6E")
+    return ("Notification status unavailable", "Unknown", "Start the local bridge to read notification status.", "#F1F5F9", "#475569")
 
 
 def _render_command_banner(
@@ -426,13 +544,19 @@ def _render_command_banner(
     theme = get_state_theme(state)
 
     ack_needed = bool(ack["required"] or state in {"PENDING_ACK", "MESSAGE_REQUESTED", "CALL_REQUESTED"})
-    state_badge = _badge_html(theme["label"], theme["icon"], theme["badge_bg"], theme["badge_fg"])
+    state_label = theme["label"]
+    if view.get("live_bridge") and state == "MESSAGE_REQUESTED":
+        state_label = "Caregiver Message Requested"
+    state_badge = _badge_html(state_label, theme["icon"], theme["badge_bg"], theme["badge_fg"])
     tier_txt = _tier_label(alert["tier"])
     tier_badge = _badge_html(tier_txt, "⚑", "#F1F5F9", "#334155") if tier_txt else ""
 
     secs = ack["seconds_left"]
     countdown_txt = f"{secs:.0f}s left" if (ack_needed and secs is not None) else ""
-    timer_speed = "Fast Demo (20s / 30s)" if demo_timers else "Standard (5m / 5m)"
+    if view.get("live_bridge"):
+        timer_speed = "ESP32 timers: 6s ACK / 3m repeat window"
+    else:
+        timer_speed = "Fast Demo (20s / 30s)" if demo_timers else "Standard (5m / 5m)"
 
     col_banner, col_btn = st.columns([2.6, 1.0])
     with col_banner:
@@ -464,27 +588,37 @@ def _render_command_banner(
 
     with col_btn:
         _html('<div style="height:0.6rem;"></div>')
-        btn_type = "primary" if ack_needed else "secondary"
-        btn_label = "✓ Confirm Check-In (PRESS ACK)" if ack_needed else "✓ No Check-In Needed"
+        repeat_ready = view.get("live_bridge") and state == "REPEAT_READY"
+        can_start_repeat = repeat_ready and view.get("finger") is True
+        btn_type = "primary" if (ack_needed or can_start_repeat) else "secondary"
+        btn_label = (
+            "▶ Start Repeat Test Event" if repeat_ready
+            else ("✓ Confirm Check-In (PRESS ACK)" if ack_needed else "✓ No Check-In Needed")
+        )
         if st.button(
             btn_label,
             type=btn_type,
             width="stretch",
-            disabled=(is_preview or not ack_needed),
-            key="ack_button",
+            disabled=(is_preview or (not can_start_repeat if repeat_ready else not ack_needed)),
+            key="repeat_event_button" if repeat_ready else "ack_button",
         ):
             now = float(st.session_state["sim_ts"])
             who = st.session_state.get("caregiver_name", "Caregiver On-Duty")
             if st.session_state.get("bridge_active", False):
-                code, msg = send_bridge_ack()
-                if code == 202:
+                command = "SIM_EVENT" if repeat_ready else "ACK"
+                code, msg = send_bridge_command(command)
+                if code == 202 and command == "ACK":
                     st.session_state["bridge_ack_pending"] = True
-                    _append_timeline_entry(now, "BRIDGE_ACK_QUEUED", "ACK queued to bridge (202); awaiting PATIENT_ACK from device.")
+                    _append_bridge_timeline_entry(now, "BRIDGE_ACK_QUEUED", "ACK queued to bridge (202); awaiting PATIENT_ACK from device.")
+                elif code == 202:
+                    _append_bridge_timeline_entry(now, "SIM_EVENT_QUEUED", "Repeat test event command queued; firmware will start it only if its cooldown and finger checks pass.")
                 else:
-                    _append_timeline_entry(now, "ADAPTER_WARNING", f"Bridge ACK returned {code or 'error'}: {msg}")
+                    _append_bridge_timeline_entry(now, "ADAPTER_WARNING", f"Bridge {command} returned {code or 'error'}: {msg}")
             else:
                 st.session_state["last_record"] = st.session_state["engine"].acknowledge(now, who or "Caregiver")
             st.rerun()
+        if repeat_ready:
+            st.caption("Starts the repeat synthetic test only when the ESP32 confirms the three-minute window and finger contact.")
         if not ack_needed and ack["acknowledged_by"]:
             st.caption(f"Checked in by: {ack['acknowledged_by']}")
 
@@ -501,11 +635,14 @@ def _render_kpi_row(view: dict[str, Any], demo_timers: bool, is_waiting: bool) -
     with k1:
         quality_plain = QUALITY_LABELS.get(hr["quality"], "Unknown")
         baseline_str = f"{hr['baseline']:.0f} BPM" if (not is_waiting and hr["baseline"] is not None) else "Not yet set"
-        hr_sub = (
-            f"{hr['status_note']} · Baseline: {baseline_str}"
-            if (not is_waiting and hr["value"] is None and hr["status_note"] in {"SIGNAL UNAVAILABLE", "DEVICE OFFLINE"})
-            else f"Baseline: {baseline_str} · {quality_plain}"
-        )
+        if view.get("live_bridge"):
+            hr_sub = hr["status_note"]
+        else:
+            hr_sub = (
+                f"{hr['status_note']} · Baseline: {baseline_str}"
+                if (not is_waiting and hr["value"] is None and hr["status_note"] in {"SIGNAL UNAVAILABLE", "DEVICE OFFLINE"})
+                else f"Baseline: {baseline_str} · {quality_plain}"
+            )
         _html(
             f"""
             <div class="pg-kpi-card">
@@ -531,12 +668,22 @@ def _render_kpi_row(view: dict[str, Any], demo_timers: bool, is_waiting: bool) -
             icon_bg, icon_fg = "#F1F5F9", "#475569"
         else:
             mot_val = "Moving" if mot["active"] else ("Quiet" if mot["active"] is False else "Unknown")
-            mot_pill = (
-                _badge_html("Pulse steady", "✓", "#DCFCE7", "#14532D")
-                if hr["recovered"]
-                else _badge_html("Pulse settling", "◷", "#FEF3C7", "#78350F")
-            )
-            mot_sub = f"Source: {mot['source']} · {format_ts_label(view['ts'])}"
+            if view.get("live_bridge"):
+                if view.get("imu_ok") is True:
+                    mot_pill = _badge_html("IMU online", "✓", "#DCFCE7", "#14532D")
+                elif view.get("imu_ok") is False:
+                    mot_pill = _badge_html("IMU offline", "!", "#FEE2E2", "#7F1D1D")
+                else:
+                    mot_pill = _badge_html("IMU status unknown", "?", "#F1F5F9", "#475569")
+                finger_label = "finger detected" if view.get("finger") is True else ("no finger" if view.get("finger") is False else "finger unknown")
+                mot_sub = f"{finger_label} · movement source: {mot['source']} · {format_ts_label(view['ts'])}"
+            else:
+                mot_pill = (
+                    _badge_html("Pulse steady", "✓", "#DCFCE7", "#14532D")
+                    if hr["recovered"]
+                    else _badge_html("Pulse settling", "◷", "#FEF3C7", "#78350F")
+                )
+                mot_sub = f"Source: {mot['source']} · {format_ts_label(view['ts'])}"
             icon_bg, icon_fg = ("#FEF3C7", "#78350F") if mot["active"] else ("#E0F2FE", "#0C4A6E")
 
         _html(
@@ -559,9 +706,26 @@ def _render_kpi_row(view: dict[str, Any], demo_timers: bool, is_waiting: bool) -
     with k3:
         ack_needed = bool(ack["required"] or view["alert"]["state"] in {"PENDING_ACK", "MESSAGE_REQUESTED", "CALL_REQUESTED"})
         secs = ack["seconds_left"]
-        timer_val = f"{secs:.0f}s" if (ack_needed and secs is not None) else ("Done" if ack["acknowledged_by"] else "--")
-        speed_pill = _badge_html("Fast Demo (20s)" if demo_timers else "Standard (5m)", "◷", "#E0F2FE", "#0C4A6E")
-        timer_sub = "Confirm Check-In needed" if ack_needed else ("Checked in" if ack["acknowledged_by"] else "No active countdown")
+        if view.get("live_bridge"):
+            repeat_s = view.get("repeat_remaining_s")
+            timer_val = (
+                f"{secs:.0f}s" if ack_needed and secs is not None
+                else "ACK" if ack_needed
+                else f"{int(repeat_s // 60):02d}:{int(repeat_s % 60):02d}" if repeat_s and repeat_s > 0
+                else "READY" if view.get("event_state") == "CALL_READY"
+                else "--"
+            )
+            speed_pill = _badge_html("ESP32: 6s / 3m", "◷", "#E0F2FE", "#0C4A6E")
+            timer_sub = (
+                "ACK countdown shown on device LCD" if ack_needed
+                else "Repeat-message window" if repeat_s and repeat_s > 0
+                else "Repeat-message window ready" if view.get("event_state") == "CALL_READY"
+                else "No active device timer"
+            )
+        else:
+            timer_val = f"{secs:.0f}s" if (ack_needed and secs is not None) else ("Done" if ack["acknowledged_by"] else "--")
+            speed_pill = _badge_html("Fast Demo (20s)" if demo_timers else "Standard (5m)", "◷", "#E0F2FE", "#0C4A6E")
+            timer_sub = "Confirm Check-In needed" if ack_needed else ("Checked in" if ack["acknowledged_by"] else "No active countdown")
         _html(
             f"""
             <div class="pg-kpi-card">
@@ -578,31 +742,40 @@ def _render_kpi_row(view: dict[str, Any], demo_timers: bool, is_waiting: bool) -
             """
         )
 
-    # KPI 4: Mock Alerts
+    # KPI 4: Live Telegram status or simulator mock alerts
     with k4:
-        active_alerts = int(esc["message"] != "NONE") + int(esc["call"] != "NONE")
-        if esc["call"] != "NONE":
-            esc_pill = _badge_html(esc["call_label"], "☎", "#FEE2E2", "#7F1D1D")
-            box_bg, box_fg = "#FEE2E2", "#7F1D1D"
-        elif esc["message"] != "NONE":
-            esc_pill = _badge_html(esc["message_label"], "✉", "#FEF3C7", "#78350F")
-            box_bg, box_fg = "#FEF3C7", "#78350F"
+        if view.get("live_bridge"):
+            title, value, detail, box_bg, box_fg = _live_notification_summary(view)
+            esc_pill = _badge_html(str((view.get("notification") or {}).get("provider") or "ROUTE"), "✉", box_bg, box_fg)
+            icon = "✉"
         else:
-            esc_pill = _badge_html("No alerts sent", "✓", "#DCFCE7", "#14532D")
-            box_bg, box_fg = "#F1F5F9", "#475569"
+            title = "Mock alerts"
+            active_alerts = int(esc["message"] != "NONE") + int(esc["call"] != "NONE")
+            value = str(active_alerts)
+            detail = "Mock only — no 911 contacted"
+            if esc["call"] != "NONE":
+                esc_pill = _badge_html(esc["call_label"], "☎", "#FEE2E2", "#7F1D1D")
+                box_bg, box_fg = "#FEE2E2", "#7F1D1D"
+            elif esc["message"] != "NONE":
+                esc_pill = _badge_html(esc["message_label"], "✉", "#FEF3C7", "#78350F")
+                box_bg, box_fg = "#FEF3C7", "#78350F"
+            else:
+                esc_pill = _badge_html("No alerts sent", "✓", "#DCFCE7", "#14532D")
+                box_bg, box_fg = "#F1F5F9", "#475569"
+            icon = "⚑"
 
         _html(
             f"""
             <div class="pg-kpi-card">
                 <div style="display:flex;justify-content:space-between;align-items:center;">
-                    <span class="pg-metric-label">Mock alerts</span>
-                    <span class="pg-icon-box" style="background:{box_bg};color:{box_fg};">⚑</span>
+                    <span class="pg-metric-label">{_esc(title)}</span>
+                    <span class="pg-icon-box" style="background:{box_bg};color:{box_fg};">{icon}</span>
                 </div>
                 <div style="display:flex;align-items:baseline;gap:0.55rem;flex-wrap:wrap;margin:0.35rem 0;">
-                    <span class="pg-kpi-value pg-mono">{active_alerts}</span>
+                    <span class="pg-kpi-value pg-mono" style="font-size:1.05rem;">{_esc(value)}</span>
                     {esc_pill}
                 </div>
-                <div style="font-size:0.82rem;color:#475569;">Mock only — no 911 contacted</div>
+                <div style="font-size:0.82rem;color:#475569;">{_esc(detail)}</div>
             </div>
             """
         )
@@ -660,34 +833,52 @@ def _render_activity_panel(view: dict[str, Any], is_preview: bool, is_waiting: b
         return
 
     esc = view["escalation"]
-    msg_icon, msg_bg, msg_fg = get_source_badge_style(
-        "SIMULATED" if esc["message"] in {"NONE", "NOT_CONFIGURED"} else ("LIVE" if esc["message"] == "SENT" else "OFFLINE")
-    )
-    call_icon, call_bg, call_fg = get_source_badge_style(
-        "SIMULATED" if esc["call"] in {"NONE", "NOT_CONFIGURED"} else ("LIVE" if esc["call"] == "SENT" else "OFFLINE")
-    )
-    _html(
-        f"""
-        <div class="pg-card" style="margin-top:0.65rem;margin-bottom:0.85rem;">
-            <div style="font-size:1.05rem;font-weight:700;color:#102A43;">Mock caregiver escalation</div>
-            <div style="font-size:0.82rem;color:#475569;margin-bottom:0.75rem;">Simulated alert channel status (prototype only)</div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.6rem;">
-                <div style="background:#F8FAFC;padding:0.6rem 0.7rem;border-radius:10px;border:1px solid #E2E8F0;">
-                    <div style="font-size:0.78rem;color:#475569;margin-bottom:0.25rem;">Text alert</div>
-                    {_badge_html(esc['message_label'], msg_icon, msg_bg, msg_fg)}
-                </div>
-                <div style="background:#F8FAFC;padding:0.6rem 0.7rem;border-radius:10px;border:1px solid #E2E8F0;">
-                    <div style="font-size:0.78rem;color:#475569;margin-bottom:0.25rem;">Phone call</div>
-                    {_badge_html(esc['call_label'], call_icon, call_bg, call_fg)}
+    if view.get("live_bridge"):
+        title, value, detail, box_bg, box_fg = _live_notification_summary(view)
+        provider = str((view.get("notification") or {}).get("provider") or "ROUTE")
+        _html(
+            f"""
+            <div class="pg-card" style="margin-top:0.65rem;margin-bottom:0.85rem;">
+                <div style="font-size:1.05rem;font-weight:700;color:#102A43;">Caregiver message status</div>
+                <div style="font-size:0.82rem;color:#475569;margin:0.25rem 0 0.75rem;">Device event and notification provider status</div>
+                <div style="background:#F8FAFC;padding:0.7rem;border-radius:10px;border:1px solid #E2E8F0;">
+                    {_badge_html(value, "✉", box_bg, box_fg)}
+                    <div style="font-size:0.9rem;font-weight:650;color:#102A43;margin-top:0.45rem;">{_esc(provider)} · {_esc(title)}</div>
+                    <div style="font-size:0.82rem;color:#475569;margin-top:0.25rem;">{_esc(detail)}</div>
                 </div>
             </div>
-        </div>
-        """
-    )
+            """
+        )
+    else:
+        msg_icon, msg_bg, msg_fg = get_source_badge_style(
+            "SIMULATED" if esc["message"] in {"NONE", "NOT_CONFIGURED"} else ("LIVE" if esc["message"] == "SENT" else "OFFLINE")
+        )
+        call_icon, call_bg, call_fg = get_source_badge_style(
+            "SIMULATED" if esc["call"] in {"NONE", "NOT_CONFIGURED"} else ("LIVE" if esc["call"] == "SENT" else "OFFLINE")
+        )
+        _html(
+            f"""
+            <div class="pg-card" style="margin-top:0.65rem;margin-bottom:0.85rem;">
+                <div style="font-size:1.05rem;font-weight:700;color:#102A43;">Mock caregiver escalation</div>
+                <div style="font-size:0.82rem;color:#475569;margin-bottom:0.75rem;">Simulated alert channel status (prototype only)</div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.6rem;">
+                    <div style="background:#F8FAFC;padding:0.6rem 0.7rem;border-radius:10px;border:1px solid #E2E8F0;">
+                        <div style="font-size:0.78rem;color:#475569;margin-bottom:0.25rem;">Text alert</div>
+                        {_badge_html(esc['message_label'], msg_icon, msg_bg, msg_fg)}
+                    </div>
+                    <div style="background:#F8FAFC;padding:0.6rem 0.7rem;border-radius:10px;border:1px solid #E2E8F0;">
+                        <div style="font-size:0.78rem;color:#475569;margin-bottom:0.25rem;">Phone call</div>
+                        {_badge_html(esc['call_label'], call_icon, call_bg, call_fg)}
+                    </div>
+                </div>
+            </div>
+            """
+        )
 
     events = list(view["events"])
     if not is_preview:
-        events.extend(st.session_state.get("timeline_extra", []))
+        extra_key = "bridge_timeline" if view.get("live_bridge") else "timeline_extra"
+        events.extend(st.session_state.get(extra_key, []))
     events.sort(key=lambda e: e["ts"] if e["ts"] is not None else -1.0, reverse=True)
     rows_html: list[str] = []
     for ev in events[:5]:
@@ -901,19 +1092,27 @@ def _get_dashboard_snapshot(advance: bool = False) -> tuple[Any, list[dict[str, 
         mock_records = get_mock_state_records(base_ts=float(st.session_state["sim_ts"]))
         raw_record = mock_records[preview_key]
         history = build_mock_history_for_state(preview_key, base_ts=float(st.session_state["sim_ts"]))
+        view = adapt_engine_record(raw_record)
     else:
         if advance and not st.session_state.get("paused", False):
             _advance_one_tick()
-        raw_record = st.session_state.get("last_record", {})
         history = st.session_state.get("history", [])
+        live_state = st.session_state.get("live_bridge_state")
+        if st.session_state.get("bridge_active") and isinstance(live_state, dict):
+            view = adapt_bridge_state(
+                live_state,
+                notification=st.session_state.get("bridge_notification"),
+                now=time.time(),
+            )
+        else:
+            view = adapt_engine_record(st.session_state.get("last_record", {}))
 
-    return raw_record, history, is_preview
+    return view, history, is_preview
 
 
 @st.fragment(run_every=1)
 def _render_live_dashboard() -> None:
-    raw_record, history, is_preview = _get_dashboard_snapshot(advance=True)
-    view = adapt_engine_record(raw_record)
+    view, history, is_preview = _get_dashboard_snapshot(advance=True)
     is_waiting = _is_initial_waiting(view, history, is_preview)
     demo_timers = bool(st.session_state.get("demo_timers", False))
 
@@ -931,15 +1130,13 @@ def _render_live_dashboard() -> None:
 
 @st.fragment(run_every=2)
 def _render_live_activity_panel() -> None:
-    raw_record, history, is_preview = _get_dashboard_snapshot()
-    view = adapt_engine_record(raw_record)
+    view, history, is_preview = _get_dashboard_snapshot()
     is_waiting = _is_initial_waiting(view, history, is_preview)
     _render_activity_panel(view, is_preview=is_preview, is_waiting=is_waiting)
 
 
 def _render_live_workspace() -> None:
-    raw_record, history, is_preview = _get_dashboard_snapshot()
-    view = adapt_engine_record(raw_record)
+    view, history, is_preview = _get_dashboard_snapshot()
     is_waiting = _is_initial_waiting(view, history, is_preview)
     col_chart, col_side = st.columns([1.65, 1.0])
     with col_chart:

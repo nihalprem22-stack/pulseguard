@@ -15,10 +15,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from adapter import (
+    adapt_bridge_state,
     adapt_engine_record,
     detect_live_feed_row,
     format_escalation_label,
     load_engine_backend,
+    send_bridge_command,
     translate_raw_row,
 )
 from charts import build_trend_figure
@@ -27,6 +29,128 @@ from simulator import ScenarioRunner, run_scenario_steps, step_engine_with_row
 
 
 class AdapterTests(unittest.TestCase):
+    @patch("adapter.urlopen")
+    def test_send_bridge_command_sends_only_allowlisted_commands(self, mock_urlopen) -> None:
+        response = mock_urlopen.return_value.__enter__.return_value
+        response.status = 202
+        response.read.return_value = b'{"status":"QUEUED"}'
+
+        status, body = send_bridge_command("SIM_EVENT")
+
+        self.assertEqual(status, 202)
+        self.assertIn("QUEUED", body)
+        request = mock_urlopen.call_args.args[0]
+        self.assertEqual(json.loads(request.data), {"command": "SIM_EVENT"})
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(send_bridge_command("MSG_SENT")[0], 400)
+        self.assertEqual(mock_urlopen.call_count, 1)
+
+    def test_live_bridge_state_preserves_synthetic_bpm_and_device_event(self) -> None:
+        view = adapt_bridge_state(
+            {
+                "patient_id": "PG-DEMO",
+                "freshness": "LIVE",
+                "age_seconds": 0.2,
+                "bpm": 184,
+                "hr": 184,
+                "bpm_display_status": "SIMULATED",
+                "hr_source": "SIMULATED",
+                "finger": True,
+                "imu_ok": True,
+                "motion": 0.42,
+                "motion_active": True,
+                "event_state": "SIM_HR_ALERT",
+                "sim_ack_pending": True,
+                "sim_ack_remaining_ms": 2750,
+                "sim_repeat_remaining_ms": 170000,
+                "device": {"connected": True, "port": "COM10", "status": "LIVE"},
+                "notification_mode": "ENABLED",
+            },
+            notification={
+                "status": "REQUEST_ACCEPTED",
+                "provider": "TELEGRAM",
+                "detail": "Telegram accepted the message request; recipient delivery is not confirmed.",
+            },
+            now=1000.0,
+        )
+
+        self.assertEqual(view["mode"], "LIVE")
+        self.assertEqual(view["hr"]["value"], 184.0)
+        self.assertEqual(view["hr"]["source"], "SIMULATED")
+        self.assertEqual(view["alert"]["state"], "PENDING_ACK")
+        self.assertTrue(view["ack"]["required"])
+        self.assertEqual(view["ack"]["seconds_left"], 2.75)
+        self.assertEqual(view["motion"]["value"], 0.42)
+        self.assertTrue(view["motion"]["active"])
+        self.assertEqual(view["notification"]["provider"], "TELEGRAM")
+        self.assertEqual(view["event_state"], "SIM_HR_ALERT")
+
+    def test_live_bridge_no_finger_and_sensor_fault_are_not_presented_as_valid_readings(self) -> None:
+        no_finger = adapt_bridge_state(
+            {
+                "freshness": "LIVE",
+                "bpm": 0,
+                "hr": None,
+                "bpm_display_status": "NO_FINGER",
+                "hr_source": "UNAVAILABLE",
+                "finger": False,
+                "imu_ok": False,
+                "motion": None,
+                "motion_active": None,
+                "event_state": "SENSOR_FAULT",
+                "device": {"connected": True, "status": "LIVE"},
+            },
+        )
+        self.assertEqual(no_finger["hr"]["display"], "000 BPM")
+        self.assertIsNone(no_finger["hr"]["value"])
+        self.assertEqual(no_finger["hr"]["source"], "UNAVAILABLE")
+        self.assertEqual(no_finger["alert"]["state"], "SENSOR_FAULT")
+        self.assertIsNone(no_finger["motion"]["value"])
+        self.assertIsNone(no_finger["motion"]["active"])
+
+    def test_stale_bridge_state_never_shows_old_bpm_as_current(self) -> None:
+        stale = adapt_bridge_state(
+            {
+                "freshness": "STALE",
+                "age_seconds": 7,
+                "bpm": 184,
+                "hr": 184,
+                "bpm_display_status": "SIMULATED",
+                "hr_source": "SIMULATED",
+                "finger": True,
+                "imu_ok": True,
+                "motion": 0.8,
+                "motion_active": True,
+                "event_state": "SIM_HR_ALERT",
+                "device": {"connected": True, "status": "STALE"},
+            },
+        )
+        self.assertEqual(stale["alert"]["state"], "OFFLINE")
+        self.assertIsNone(stale["hr"]["value"])
+        self.assertEqual(stale["hr"]["status_note"], "TELEMETRY STALE")
+        self.assertIsNone(stale["motion"]["value"])
+
+    def test_live_repeat_cooldown_is_shown_as_a_message_window(self) -> None:
+        view = adapt_bridge_state(
+            {
+                "freshness": "LIVE",
+                "bpm": 76,
+                "hr": 76,
+                "bpm_display_status": "SIMULATED",
+                "hr_source": "SIMULATED",
+                "finger": True,
+                "imu_ok": True,
+                "motion": 0.03,
+                "motion_active": False,
+                "event_state": "CALL_COOLDOWN",
+                "sim_repeat_remaining_ms": 170000,
+                "device": {"connected": True, "status": "LIVE"},
+            },
+        )
+        self.assertEqual(view["alert"]["state"], "REPEAT_WINDOW")
+        self.assertEqual(view["repeat_remaining_s"], 170.0)
+        self.assertIn("Repeat message window", view["alert"]["reason"])
+
     def test_translates_hr_and_bpm_and_unconfirmed_keys(self) -> None:
         row_hr, issues_hr = translate_raw_row(
             {
@@ -361,6 +485,114 @@ class StreamlitAppTests(unittest.TestCase):
                 self.assertIn("PRESS ACK", html_out)
             if state_key == "CALL_REQUESTED":
                 self.assertIn("CALL REQUESTED", html_out)
+
+    @patch("simulator.step_engine_with_row", side_effect=AssertionError("live mode must not run the demo engine"))
+    @patch(
+        "adapter.fetch_bridge_events",
+        return_value={
+            "events": [
+                {
+                    "seq": 1,
+                    "event_type": "action",
+                    "action": "CAREGIVER_MESSAGE_REQUEST",
+                    "event_id": 4,
+                    "simulated": True,
+                },
+                {
+                    "seq": 2,
+                    "event_type": "notification",
+                    "action": "CAREGIVER_MESSAGE_REQUEST",
+                    "status": "REQUEST_ACCEPTED",
+                    "provider": "TELEGRAM",
+                    "detail": "Telegram accepted the request; delivery is not confirmed.",
+                },
+            ],
+            "bridge_instance_id": "test-bridge",
+            "next_after": 2,
+            "cursor_ahead": False,
+        },
+    )
+    @patch(
+        "adapter.fetch_bridge_state",
+        return_value=(
+            True,
+            {
+                "patient_id": "PG-DEMO",
+                "freshness": "LIVE",
+                "age_seconds": 0.1,
+                "bpm": 184,
+                "hr": 184,
+                "bpm_display_status": "SIMULATED",
+                "hr_source": "SIMULATED",
+                "finger": True,
+                "imu_ok": True,
+                "motion": 0.88,
+                "motion_active": True,
+                "event_state": "SIM_ACK_PENDING",
+                "sim_ack_pending": True,
+                "sim_ack_remaining_ms": 3200,
+                "sim_repeat_remaining_ms": 0,
+                "device": {"connected": True, "port": "COM10", "status": "LIVE"},
+                "notification_mode": "ENABLED",
+            },
+        ),
+    )
+    def test_live_dashboard_uses_bridge_without_running_mock_alert_engine(
+        self, _mock_state, _mock_events, _mock_step
+    ) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=15).run()
+        self.assertFalse(at.exception, msg=f"Live dashboard raised exception: {at.exception}")
+        self.assertTrue(at.session_state["bridge_active"])
+        self.assertEqual(at.session_state["live_bridge_state"]["bpm"], 184)
+        self.assertEqual(at.session_state["timeline_extra"], [])
+        self.assertTrue(any(row["type"] == "TELEGRAM_REQUEST_ACCEPTED" for row in at.session_state["bridge_timeline"]))
+        html_out = "\n".join(el.value for el in at.markdown)
+        self.assertIn("SIMULATED", html_out)
+        self.assertIn("Accepted by Telegram", html_out)
+        self.assertIn("delivery is not confirmed", html_out)
+
+    @patch("adapter.send_bridge_command", return_value=(202, '{"status":"QUEUED"}'))
+    @patch(
+        "adapter.fetch_bridge_events",
+        return_value={"events": [], "bridge_instance_id": "repeat-test", "next_after": 0},
+    )
+    @patch(
+        "adapter.fetch_bridge_state",
+        return_value=(
+            True,
+            {
+                "patient_id": "PG-DEMO",
+                "freshness": "LIVE",
+                "age_seconds": 0.1,
+                "bpm": 76,
+                "hr": 76,
+                "bpm_display_status": "SIMULATED",
+                "hr_source": "SIMULATED",
+                "finger": True,
+                "imu_ok": True,
+                "motion": 0.02,
+                "motion_active": False,
+                "event_state": "CALL_READY",
+                "sim_repeat_remaining_ms": 0,
+                "device": {"connected": True, "port": "COM10", "status": "LIVE"},
+                "notification_mode": "ENABLED",
+            },
+        ),
+    )
+    def test_live_dashboard_shows_repeat_event_control_only_when_ready_and_finger_present(
+        self, _mock_state, _mock_events, _mock_send
+    ) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=15).run()
+        self.assertFalse(at.exception, msg=f"Live dashboard raised exception: {at.exception}")
+        buttons = [button for button in at.button if button.label == "▶ Start Repeat Test Event"]
+        self.assertEqual(len(buttons), 1)
+        self.assertFalse(buttons[0].disabled)
+        buttons[0].click().run()
+        _mock_send.assert_called_with("SIM_EVENT")
 
 
 if __name__ == "__main__":

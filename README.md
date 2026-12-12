@@ -1,82 +1,84 @@
-# PulseGuard Prototype
+# PulseGuard prototype
 
-> **Educational prototype — not medical.** PulseGuard displays sensor or synthetic demo data and may queue mock caregiver alerts. It does not diagnose, treat, predict, or prevent any condition, and does not contact emergency services.
+**Educational prototype, not a medical device.** PulseGuard displays sensor and generated demo data and can send a caregiver test message through Telegram. It does not diagnose, treat, predict, or prevent any condition and does not contact emergency services.
 
-PulseGuard combines ESP32 firmware, a local USB-serial bridge, and a Streamlit caregiver dashboard. The dashboard can also run without hardware using deterministic synthetic scenarios.
+The ESP32, USB bridge, Telegram sender, and caregiver dashboard run together on the Arduino-connected laptop. The ESP32 owns sensing and event decisions; the Python bridge owns the USB serial port and Telegram connection; the dashboard reads the bridge on localhost.
 
-## Quick start: dashboard demo
+## ESP32 firmware
 
-Install Python 3.10 or later and the project dependencies:
+Create an Arduino sketch folder named `PulseGuardSensors`, copy `PulseGuardSensors.ino`, `demo_hr_dataset.h`, and `pulse_signal_quality.h` into it, then open the sketch in Arduino IDE. Install **PulseSensor Playground** and **hd44780 by Bill Perry** from Library Manager. The MPU6050 uses raw I2C `Wire` reads, so `Adafruit_MPU6050` is not required.
 
-```powershell
-python -m pip install -r requirements.txt
-```
+Connect the ESP32 to the Arduino laptop with a USB data cable and upload the firmware. In Device Manager, find the ESP32's actual COM port. Do not use a Bluetooth COM port for the USB bridge.
 
-Start the dashboard:
+The generated BPM is synthetic demo data, not a sensor measurement or patient dataset. On the LCD, `HR*` marks synthetic BPM and `000 BPM` means finger contact is not detected. The dashboard marks synthetic BPM as `SIMULATED` and shows the IMU/movement and firmware event state separately.
 
-```powershell
-python -m streamlit run app.py
-```
+## One-time laptop setup
 
-Open [http://127.0.0.1:8501](http://127.0.0.1:8501), then click **Start Guided Demo** or **Start Simulation**. Demo readings are synthetic and are not patient data.
-
-## Live ESP32 setup
-
-### Prepare and upload firmware
-
-Create an Arduino sketch folder named `PulseGuardSensors`. Copy `PulseGuardSensors.ino`, `demo_hr_dataset.h`, and `pulse_signal_quality.h` from this repository root into it, then open the sketch in Arduino IDE. Install **PulseSensor Playground** and **hd44780 by Bill Perry** from Library Manager. The MPU6050 uses raw I2C `Wire` reads; `Adafruit_MPU6050` is not required.
-
-Connect the ESP32 to the computer using a USB data cable and upload the firmware. Find the board's USB serial port in Device Manager (for example, a CP210x, CH340, or USB Serial/JTAG COM port). Do not use a Bluetooth COM port for this USB bridge.
-
-### Start bridge and dashboard
-
-In one PowerShell window, start the bridge with the board's actual COM port:
+On the Arduino-connected laptop, install the official 64-bit CPython 3.12 from python.org. If `python` currently opens an MSYS path such as `C:\msys64\ucrt64\bin\python.exe`, use the Windows `py -3.12` launcher below; the dashboard packages need standard Windows wheels.
 
 ```powershell
-python .\pulseguard_bridge.py --port COM5
+py -3.12 -m pip install -r requirements.txt
 ```
 
-Replace `COM5` with the port assigned to the ESP32 and leave this window open. The bridge API is loopback-only at `http://127.0.0.1:8765`; its root `/` is not a web page. Check connection status at `http://127.0.0.1:8765/healthz`.
+The bridge needs `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in its process environment to send real Telegram messages. Set them in the PowerShell window that will run the bridge. Keep the bot token private and never save it in project files or share screenshots containing it. Find the numeric chat ID using the bot's `/start` update, not a display name or username.
 
-In another window, start the dashboard as described above. It polls bridge telemetry and events automatically; caregiver check-ins are sent to the bridge. Bridge setup, API details, and optional notification configuration are in [BRIDGE.md](BRIDGE.md).
+## Start the live prototype
 
-Notifications are disabled by default. Keep them disabled for a demo unless a provider and consenting recipient have been deliberately configured. See [BRIDGE.md](BRIDGE.md) for safety and setup details.
+Use two PowerShell windows on the **same laptop that has the ESP32 plugged in**. Replace `COM5` with the port shown for the ESP32.
 
-## Tests and offline checks
-
-Run the dashboard test suite:
+**Window 1 — bridge and Telegram:**
 
 ```powershell
-python -m unittest discover -s tests -v
+Set-Location -LiteralPath 'C:\path\to\PulseGuard'
+$secure = Read-Host 'Paste the BotFather token' -AsSecureString
+$ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+try {
+    $env:TELEGRAM_BOT_TOKEN = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
+} finally {
+    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
+}
+$env:TELEGRAM_CHAT_ID = '<numeric Telegram chat ID>'
+py -3.12 .\pulseguard_bridge.py --port COM5 --enable-notifications
 ```
 
-Run the bridge and firmware offline checks:
+Leave the bridge running. Check `http://127.0.0.1:8765/healthz` to confirm serial connection; the API root `/` is not a web page.
+
+**Window 2 — dashboard:**
 
 ```powershell
-python .\offline_simulation.py
+Set-Location -LiteralPath 'C:\path\to\PulseGuard'
+py -3.12 -m streamlit run app.py --server.address 127.0.0.1
 ```
 
-The offline simulation uses mocked serial and notification providers; it does not use hardware or send network requests. A C++ compiler (`g++`) is required for its shared firmware pulse-logic simulation.
+Open `http://127.0.0.1:8501`. The dashboard refreshes live ESP32 telemetry and bridge notification events. Telegram `REQUEST_ACCEPTED` means Telegram accepted the send request; it does not confirm delivery or that the recipient read the message. Caregiver ACKs and the explicit repeat-test event command are sent to the ESP32 through the local bridge; the repeat-test button appears only when firmware reports the repeat window ready and finger contact is present.
 
-## Project structure
+Both processes must run on the Arduino-connected laptop because the bridge deliberately listens only on loopback. No Wi-Fi connection to the ESP32 is needed for this USB-to-laptop dashboard path.
 
-- `app.py` — Streamlit caregiver dashboard.
-- `adapter.py` — telemetry normalization, engine loading, and bridge API client.
-- `simulator.py`, `mock_engine.py`, `mock_states.py` — deterministic synthetic scenarios and demo engine.
-- `charts.py`, `live_chart_component.py`, `components/`, `static/` — trend visualizations and local assets.
-- `pulseguard_bridge.py`, `pulseguard_notifications.py` — USB-serial bridge and optional notification routing.
-- `PulseGuardSensors.ino`, `demo_hr_dataset.h`, `pulse_signal_quality.h` — ESP32 firmware sources.
-- `offline_simulation.py` — hardware-free bridge and firmware checks.
+## Demo mode and validation
+
+The dashboard simulator can be used when no ESP32 bridge is connected. Its readings and mock alerts are clearly separate from live device events. Do not run demo simulations as if they were patient data.
+
+Run dashboard checks:
+
+```powershell
+py -3.12 -m unittest discover -s tests -v
+```
+
+Run bridge and firmware offline checks:
+
+```powershell
+py -3.12 .\offline_simulation.py
+```
+
+The offline simulation uses mocked serial and notification providers; it does not use hardware or send Telegram messages. A C++ compiler (`g++`) is required for its shared firmware pulse-logic simulation.
+
+## Project files
+
+- `PulseGuardSensors.ino`, `demo_hr_dataset.h`, `pulse_signal_quality.h` — ESP32 firmware.
+- `pulseguard_bridge.py`, `pulseguard_notifications.py` — USB serial bridge and Telegram routing.
+- `app.py`, `adapter.py`, `charts.py`, `styles.py` — dashboard and live bridge adapter.
+- `simulator.py`, `mock_engine.py`, `mock_states.py` — offline dashboard demo scenarios.
+- `components/`, `static/`, `live_chart_component.py` — live trend chart.
 - `tests/test_pulseguard.py` — dashboard and adapter tests.
-- `UI-REVIEW.md` — dashboard review notes.
-- `BRIDGE.md` — bridge API, hardware, and notification documentation.
-
-## Demo walkthrough
-
-1. Enable **Demo timers (compressed)** to use the 20-second ACK and 30-second repeat windows.
-2. Select **Stable** to show simulated baseline readings.
-3. Select **Movement** to show movement, recovery, pending acknowledgement, and caregiver ACK.
-4. Select **Simulated event** or **No acknowledgement** to demonstrate mock escalation.
-5. Select **Device offline** to demonstrate stale-data handling.
-
-All readings and alerts in the walkthrough are simulated. No real emergency services are contacted.
+- `offline_simulation.py` — hardware-free bridge and firmware checks.
+- `BRIDGE.md` — API, hardware, and Telegram setup details.

@@ -381,6 +381,182 @@ def adapt_engine_record(record: Any) -> dict[str, Any]:
     }
 
 
+def adapt_bridge_state(
+    raw_state: Any,
+    notification: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Build the dashboard view directly from ESP32/bridge state.
+
+    Live firmware state is authoritative: this function only normalizes it and
+    never runs the dashboard's separate demo alert engine.
+    """
+    state = raw_state if isinstance(raw_state, dict) else {}
+    device_raw = state.get("device") if isinstance(state.get("device"), dict) else {}
+    freshness = str(state.get("freshness") or device_raw.get("status") or "UNKNOWN").upper()
+    connected_raw = device_raw.get("connected")
+    connected = connected_raw if isinstance(connected_raw, bool) else None
+    age_raw = state.get("age_seconds")
+    age_s = round(float(age_raw), 1) if _is_finite_number(age_raw) and float(age_raw) >= 0 else None
+    age_label = f"{age_s:.0f}s ago" if age_s is not None else "unknown"
+
+    finger = state.get("finger") if isinstance(state.get("finger"), bool) else None
+    imu_ok = state.get("imu_ok") if isinstance(state.get("imu_ok"), bool) else None
+    hr_source = str(state.get("hr_source") or "UNAVAILABLE").upper()
+    bpm_status = str(state.get("bpm_display_status") or "UNAVAILABLE").upper()
+    bpm_raw = state.get("bpm")
+    hr_raw = state.get("hr")
+    candidate = bpm_raw if bpm_raw is not None else hr_raw
+    bpm = float(candidate) if _is_finite_number(candidate) and 20 <= float(candidate) <= 250 else None
+    if freshness != "LIVE" or hr_source not in {"LIVE", "SIMULATED"}:
+        bpm = None
+    if bpm_status in {"UNAVAILABLE", "UNVERIFIED", "HOLD_LAST", "NO_FINGER"} and hr_source != "SIMULATED":
+        bpm = None
+    no_finger = finger is False or bpm_status == "NO_FINGER"
+    if no_finger and freshness == "LIVE":
+        hr_display, hr_note = "000 BPM", "NO FINGER — no pulse measurement"
+        bpm = None
+    elif bpm is not None:
+        hr_display = f"{bpm:.0f} BPM"
+        hr_note = "SIMULATED TEST DATA" if hr_source == "SIMULATED" else bpm_status
+    else:
+        hr_display = "-- BPM"
+        hr_note = "TELEMETRY STALE" if freshness == "STALE" else (
+            "DEVICE OFFLINE" if freshness == "OFFLINE" else "SIGNAL UNAVAILABLE"
+        )
+
+    motion_raw = state.get("motion")
+    motion_value = (
+        round(float(motion_raw), 2)
+        if freshness == "LIVE" and imu_ok is True and _is_finite_number(motion_raw) and float(motion_raw) >= 0
+        else None
+    )
+    motion_active = state.get("motion_active") if freshness == "LIVE" and imu_ok is True and isinstance(state.get("motion_active"), bool) else None
+    event_state = str(state.get("event_state") or "UNKNOWN").upper()
+    if freshness in {"OFFLINE", "STALE"}:
+        alert_state = "OFFLINE"
+    elif event_state in {"MOVING"}:
+        alert_state = "MOVEMENT"
+    elif event_state in {"SIM_HR_ALERT", "SIM_ACK_PENDING"}:
+        alert_state = "PENDING_ACK"
+    elif event_state == "SIM_ESCALATED":
+        alert_state = "MESSAGE_REQUESTED"
+    elif event_state == "SIM_HR_ACKED":
+        alert_state = "ACKNOWLEDGED"
+    elif event_state == "CALL_COOLDOWN":
+        alert_state = "REPEAT_WINDOW"
+    elif event_state == "CALL_READY":
+        alert_state = "REPEAT_READY"
+    elif event_state == "SENSOR_FAULT" or imu_ok is False:
+        alert_state = "SENSOR_FAULT"
+    elif event_state == "IDLE":
+        alert_state = "STABLE"
+    else:
+        alert_state = "UNKNOWN"
+
+    repeat_remaining_ms = state.get("sim_repeat_remaining_ms")
+    repeat_remaining_s = (
+        max(0.0, float(repeat_remaining_ms) / 1000.0)
+        if freshness == "LIVE" and _is_finite_number(repeat_remaining_ms)
+        else None
+    )
+    ack_pending_raw = state.get("sim_ack_pending")
+    ack_pending = (
+        ack_pending_raw
+        if isinstance(ack_pending_raw, bool)
+        else event_state in {"SIM_HR_ALERT", "SIM_ACK_PENDING"}
+    )
+    if freshness != "LIVE":
+        ack_pending = False
+    ack_remaining_ms = state.get("sim_ack_remaining_ms")
+    ack_seconds_left = (
+        max(0.0, float(ack_remaining_ms) / 1000.0)
+        if freshness == "LIVE" and ack_pending and _is_finite_number(ack_remaining_ms)
+        else None
+    )
+    if event_state == "CALL_COOLDOWN" and _is_finite_number(repeat_remaining_ms) and repeat_remaining_ms > 0:
+        reason = f"Repeat message window active · {int(float(repeat_remaining_ms) / 1000)} seconds remaining."
+    elif event_state == "CALL_READY":
+        reason = "Repeat message window ready."
+    elif alert_state == "PENDING_ACK":
+        reason = "ESP32 acknowledgement window active; countdown is shown on the device LCD."
+    elif alert_state == "MESSAGE_REQUESTED":
+        reason = "The ESP32 requested a caregiver message. Check the Telegram status below."
+    elif alert_state == "SENSOR_FAULT":
+        reason = "IMU unavailable; movement data is not available."
+    elif freshness == "STALE":
+        reason = "ESP32 telemetry is stale; no current sensor values are shown."
+    elif alert_state == "OFFLINE":
+        reason = "ESP32 telemetry is offline; no current sensor values are shown."
+    else:
+        reason = f"ESP32 event state: {event_state}."
+
+    notification_row = notification if isinstance(notification, dict) else {}
+    notification_status = str(notification_row.get("status") or "NONE").upper()
+    if notification_status in {"REQUEST_ACCEPTED", "REQUESTED"}:
+        message_status = "REQUESTED"
+    elif notification_status == "FAILED":
+        message_status = "FAILED"
+    elif notification_status in {"DISABLED", "NOT_CONFIGURED"}:
+        message_status = "NOT_CONFIGURED"
+    else:
+        message_status = "NONE"
+
+    return {
+        "ts": float(now if now is not None else time.time()),
+        "patient_id": str(state.get("patient_id") or "PulseGuard Demo"),
+        "mode": "LIVE" if freshness == "LIVE" else "OFFLINE",
+        "device": {
+            "connected": connected,
+            "age_s": age_s,
+            "conn_label": "CONNECTED" if connected else ("DEVICE OFFLINE" if connected is False else "unknown"),
+            "age_label": age_label,
+            "freshness": freshness,
+            "port": device_raw.get("port"),
+        },
+        "hr": {
+            "value": bpm,
+            "display": hr_display,
+            "status_note": hr_note,
+            "source": hr_source if bpm is not None else "UNAVAILABLE",
+            "quality": "SIMULATED" if hr_source == "SIMULATED" and bpm is not None else bpm_status,
+            "baseline": None,
+            "recovered": bpm is not None,
+        },
+        "motion": {
+            "value": motion_value,
+            "active": motion_active,
+            "display": "unknown" if motion_active is None else (f"ACTIVE ({motion_value:.2f})" if motion_active and motion_value is not None else ("ACTIVE" if motion_active else f"QUIET ({motion_value:.2f})" if motion_value is not None else "QUIET")),
+            "source": "LIVE" if motion_value is not None else "UNAVAILABLE",
+        },
+        "alert": {
+            "state": alert_state,
+            "tier": "HIGH" if alert_state in {"PENDING_ACK", "MESSAGE_REQUESTED"} else ("OFFLINE" if alert_state == "OFFLINE" else "NONE"),
+            "reason": reason,
+        },
+        "ack": {
+            "required": freshness == "LIVE" and (bool(ack_pending) or event_state == "SIM_ESCALATED"),
+            "seconds_left": ack_seconds_left,
+            "acknowledged_by": "Device" if event_state == "SIM_HR_ACKED" else None,
+        },
+        "escalation": {
+            "message": message_status,
+            "call": "NONE",
+            "message_label": format_escalation_label("message", message_status),
+            "call_label": "NONE",
+        },
+        "actions": [],
+        "events": [],
+        "live_bridge": True,
+        "event_state": event_state,
+        "repeat_remaining_s": repeat_remaining_s,
+        "finger": finger,
+        "imu_ok": imu_ok,
+        "notification": notification_row,
+        "notification_mode": str(state.get("notification_mode") or "UNKNOWN").upper(),
+    }
+
+
 def detect_live_feed_row(
     feed_path: Path | None = None,
     last_line_count: int = 0,
@@ -453,13 +629,16 @@ def fetch_bridge_events(
         return None
 
 
-def send_bridge_ack(
+def send_bridge_command(
+    command: str,
     base_url: str = DEFAULT_BRIDGE_URL,
     timeout: float = 1.0,
 ) -> tuple[int | None, str]:
-    """Send caregiver ACK command to `POST /api/v1/commands` (no Origin header)."""
+    """Send a supported device command through the loopback bridge API."""
+    if command not in {"ACK", "SIM_EVENT"}:
+        return 400, "Unsupported bridge command."
     url = f"{base_url.rstrip('/')}/api/v1/commands"
-    body = json.dumps({"command": "ACK"}).encode("utf-8")
+    body = json.dumps({"command": command}).encode("utf-8")
     req = Request(
         url,
         data=body,
@@ -473,3 +652,11 @@ def send_bridge_ack(
         return exc.code, exc.reason or "HTTP error"
     except (URLError, TimeoutError, OSError, ValueError) as exc:
         return None, str(exc)
+
+
+def send_bridge_ack(
+    base_url: str = DEFAULT_BRIDGE_URL,
+    timeout: float = 1.0,
+) -> tuple[int | None, str]:
+    """Send caregiver ACK command to `POST /api/v1/commands` (no Origin header)."""
+    return send_bridge_command("ACK", base_url=base_url, timeout=timeout)

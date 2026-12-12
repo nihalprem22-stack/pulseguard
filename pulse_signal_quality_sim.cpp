@@ -93,17 +93,20 @@ int main() {
 
   expect("finger-contact demo starts immediately with very high BPM",
          demoHrSampleAt(0).bpm > SIMULATED_HIGH_BPM && demoHrSampleAt(0).abnormal);
-  expect("demo high BPM stays abnormal through its opening interval",
-         demoHrSampleAt(29).bpm > SIMULATED_HIGH_BPM &&
-             demoHrSampleAt(0).bpm != demoHrSampleAt(1).bpm);
+  expect("initial simulated high BPM stays variable near the end of three minutes",
+         demoHrSampleAt(179).bpm > SIMULATED_HIGH_BPM &&
+             demoHrSampleAt(178).bpm != demoHrSampleAt(179).bpm);
   bool demoHighValuesValid = true;
   for (uint32_t second = 0; second < DEMO_HR_HIGH_SECONDS; ++second)
     demoHighValuesValid = demoHighValuesValid && demoHrSampleAt(second).bpm > 180;
   expect("every initial simulated high BPM remains above 180", demoHighValuesValid);
-  expect("demo sequence transitions to recovery", demoHrSampleAt(30).bpm == 86);
-  expect("demo dataset does not invent a second abnormal episode", !demoHrSampleAt(35).abnormal);
-  expect("demo dataset stays at baseline after its one-shot scenario",
-         !demoHrSampleAt(40).abnormal && demoHrSampleAt(80).bpm == 76);
+  expect("initial demo transitions to recovery after three minutes",
+         demoHrSampleAt(DEMO_HR_HIGH_SECONDS).bpm == 86);
+  expect("demo dataset does not invent a second abnormal episode",
+         !demoHrSampleAt(DEMO_HR_HIGH_SECONDS + 1).abnormal);
+  expect("demo dataset returns to baseline after its recovery interval",
+         !demoHrSampleAt(DEMO_HR_HIGH_SECONDS + 5).abnormal &&
+             demoHrSampleAt(DEMO_HR_HIGH_SECONDS + 5).bpm == 76);
   expect("explicit test event provides a sustained abnormal sample",
          simulatedTestEventSample(0).bpm > 180 &&
              simulatedTestEventSample(0).bpm != simulatedTestEventSample(1000).bpm);
@@ -115,8 +118,8 @@ int main() {
   expect("second sequence remains variable after its former 20-second cutoff",
          simulatedTestEventSample(25000).bpm > 180 &&
              simulatedTestEventSample(25000).bpm != simulatedTestEventSample(26000).bpm);
-  expect("second sequence sustains high BPM through 59 seconds",
-         simulatedTestEventSample(59000).bpm > 180);
+  expect("second sequence sustains high BPM through 179 seconds",
+         simulatedTestEventSample(179000).bpm > 180);
   expect("explicit test event returns to recovery after its high phase",
          simulatedTestEventSample(SIM_TEST_EVENT_HIGH_MS).bpm == 86);
   expect("button press begun before six-second deadline stays eligible after debounce",

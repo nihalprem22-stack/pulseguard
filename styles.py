@@ -84,6 +84,33 @@ STATE_THEME: dict[str, dict[str, str]] = {
         "icon": "✕",
         "label": "DEVICE OFFLINE",
     },
+    "SENSOR_FAULT": {
+        "accent": "#B45309",
+        "bg": "linear-gradient(90deg, #FFFFFF 0%, #FFFBEB 100%)",
+        "border": "#FCD34D",
+        "badge_bg": "#FEF3C7",
+        "badge_fg": "#78350F",
+        "icon": "!",
+        "label": "SENSOR FAULT",
+    },
+    "REPEAT_WINDOW": {
+        "accent": "#0369A1",
+        "bg": "linear-gradient(90deg, #FFFFFF 0%, #F0F9FF 100%)",
+        "border": "#7DD3FC",
+        "badge_bg": "#E0F2FE",
+        "badge_fg": "#0C4A6E",
+        "icon": "◷",
+        "label": "Repeat-Message Window",
+    },
+    "REPEAT_READY": {
+        "accent": "#1D6A63",
+        "bg": "linear-gradient(90deg, #FFFFFF 0%, #CCFBF1 45%)",
+        "border": "#5EEAD4",
+        "badge_bg": "#CCFBF1",
+        "badge_fg": "#045C56",
+        "icon": "✓",
+        "label": "Repeat Test Ready",
+    },
 }
 
 DEFAULT_STATE_THEME: dict[str, str] = {
