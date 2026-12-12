@@ -4,12 +4,12 @@
 
 // Fully synthetic, deterministic one-second scenarios for the demo only.
 // They are not copied from patients or intended for clinical interpretation.
-static constexpr uint8_t DEMO_HR_SCENARIO_SECONDS = 40;
 static constexpr uint8_t SIM_HR_CONFIRM_WINDOWS = 5;
 static constexpr uint8_t SIM_HR_RECOVERY_WINDOWS = 3;
-static constexpr uint8_t DEMO_HR_HIGH_SECONDS = 30;
-// Keep the second test episode high long enough for the ACK/message/call flow.
-static constexpr uint32_t SIM_TEST_EVENT_HIGH_MS = 60000;
+// Hold both synthetic episodes high for the configured three-minute demo span.
+static constexpr uint32_t DEMO_HR_HIGH_SECONDS = 3UL * 60UL;
+static constexpr uint32_t DEMO_HR_RECOVERY_SECONDS = 5;
+static constexpr uint32_t SIM_TEST_EVENT_HIGH_MS = 3UL * 60UL * 1000UL;
 static constexpr int SIMULATED_HIGH_BPM = 180;
 static constexpr uint16_t DEMO_HIGH_BPM_PATTERN[] = {
     184, 191, 187, 198, 193, 186, 196, 189, 201, 192,
@@ -35,14 +35,11 @@ struct DemoHrSample {
 };
 
 inline DemoHrSample demoHrSampleAt(uint32_t elapsedSeconds) {
-  const uint8_t second = elapsedSeconds < DEMO_HR_SCENARIO_SECONDS
-                             ? static_cast<uint8_t>(elapsedSeconds)
-                             : DEMO_HR_SCENARIO_SECONDS;
-  if (second < DEMO_HR_HIGH_SECONDS) {
-    const uint16_t bpm = DEMO_HIGH_BPM_PATTERN[second % DEMO_HIGH_BPM_PATTERN_LENGTH];
+  if (elapsedSeconds < DEMO_HR_HIGH_SECONDS) {
+    const uint16_t bpm = DEMO_HIGH_BPM_PATTERN[elapsedSeconds % DEMO_HIGH_BPM_PATTERN_LENGTH];
     return {bpm, DemoHrPhase::HIGH_PHASE, true};
   }
-  if (second < DEMO_HR_HIGH_SECONDS + 5)
+  if (elapsedSeconds < DEMO_HR_HIGH_SECONDS + DEMO_HR_RECOVERY_SECONDS)
     return {86, DemoHrPhase::RECOVERY, false};
   return {76, DemoHrPhase::BASELINE, false};
 }

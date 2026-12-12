@@ -117,9 +117,14 @@ R["firmware_bpm_history_reset_is_not_recursive"] = (
     "clearCleanBpmHistory();" not in reset_body and
     "latestCleanBpm = 0;" in reset_body and "lastCleanBeatMs = 0;" in reset_body
 )
-R["firmware_imu_fault_does_not_bypass_patient_acknowledgement"] = (
-    "CAREGIVER_SENSOR_FAULT_REQUEST" not in firmware_source and
-    'setLcdNotice("MPU OFFLINE")' in firmware_source
+mpu_lost_start = firmware_source.find("static void markMpuLost(")
+mpu_lost_end = firmware_source.find("static void updateAccelerometer", mpu_lost_start)
+mpu_lost_body = firmware_source[mpu_lost_start:mpu_lost_end]
+R["firmware_imu_fault_reports_loss_without_bypassing_acknowledgement"] = (
+    'if (movementEventActive) emitAction("CAREGIVER_SENSOR_FAULT_REQUEST");' in mpu_lost_body and
+    'setLcdNotice("MPU OFFLINE")' in mpu_lost_body and
+    "simulationAckPending = false;" not in mpu_lost_body and
+    "startBeep(" not in mpu_lost_body
 )
 R["firmware_pulse_health_has_live_and_init_fields"] = (
     'Serial.print(",\\\"pulse_ok\\\":");\n  Serial.print("false");' in firmware_source and
@@ -154,6 +159,14 @@ R["firmware_sim_alert_beeps_and_starts_six_second_ack_at_detection"] = (
     "startBeep(now, SIM_ALERT_BEEP_MS)" in sim_ack_start_body and
     "simulationAckPending = true" in sim_ack_start_body
 )
+sim_hr_start = firmware_source.find("static void serviceSimulatedHeartRate(")
+sim_hr_end = firmware_source.find("static void startMovementEvent", sim_hr_start)
+sim_hr_body = firmware_source[sim_hr_start:sim_hr_end]
+R["firmware_initial_high_rate_continues_after_alert_starts"] = (
+    sim_hr_start >= 0 and sim_hr_end > sim_hr_start and
+    "else if (simulationAckForcedNormal)" in sim_hr_body and
+    "simulationAckForcedNormal || simulationInitialEventPlayed" not in sim_hr_body
+)
 R["firmware_sends_message_at_sim_ack_deadline"] = (
     "simulatedEscalationAtDeadline(" in sim_ack_service_body and
     "SIM_ALERT_ACK_WINDOW_MS" in sim_ack_service_body and
@@ -165,11 +178,11 @@ R["firmware_sends_message_at_sim_ack_deadline"] = (
 R["firmware_lcd_keeps_ack_countdown_visible_without_finger"] = (
     lcd_update_body.find("if (simulationAckPending)") >= 0 and
     lcd_update_body.find("if (simulationAckPending)") < lcd_update_body.find("if (lcdNotice[0]") and
-    '"ACK MSG %02lus"' in lcd_update_body and '"ACK CALL %02lus"' in lcd_update_body
+    '"ACK MSG %02lus"' in lcd_update_body and '"ACK CALL %02lus"' not in lcd_update_body
 )
 R["firmware_lcd_ack_cooldown_reset_is_immediately_visible"] = (
     'if (showAckCooldownOnLcd &&' in lcd_update_body and
-    '"CALL IN %02lu:%02lu"' in lcd_update_body and
+    '"MSG IN %02lu:%02lu"' in lcd_update_body and
     "acknowledgeSimulatedEvent(simulatedHrAlertState, now);" in firmware_source
 )
 R["firmware_exposes_current_simulated_event_state"] = (
@@ -212,6 +225,16 @@ R["firmware_patient_ack_stops_buzzer"] = (
     "showAckCooldownOnLcd = true;" in firmware_source and
     "lcdNotice[0] = '\\0';" in firmware_source
 )
+button_poll_start = firmware_source.find("static void pollAckButton(")
+button_poll_end = firmware_source.find("static void processHostCommand", button_poll_start)
+button_poll_body = firmware_source[button_poll_start:button_poll_end]
+R["firmware_button_is_debounced_and_acknowledges_on_press"] = (
+    button_poll_start >= 0 and button_poll_end > button_poll_start and
+    "digitalRead(ACK_BUTTON_PIN)" in button_poll_body and
+    "BUTTON_DEBOUNCE_MS" in button_poll_body and
+    "stableButtonState == LOW" in button_poll_body and
+    "acknowledgeByPatient(now, ackButtonPressedAtMs)" in button_poll_body
+)
 R["firmware_uses_audible_tone_for_passive_speaker"] = (
     "tone(BUZZER_PIN, BUZZER_FREQUENCY_HZ);" in firmware_source and
     "noTone(BUZZER_PIN);" in firmware_source and
@@ -220,12 +243,14 @@ R["firmware_uses_audible_tone_for_passive_speaker"] = (
 )
 R["firmware_repeat_window_is_three_minutes"] = (
     "STANDARD_REPEAT_EVENT_WINDOW_MS = 3UL * 60UL * 1000UL" in firmware_source and
-    '"CALL IN %02lu:%02lu"' in firmware_source and
-    '"CALL READY"' in firmware_source
+    '"MSG IN %02lu:%02lu"' in firmware_source and
+    '"MSG READY"' in firmware_source
 )
 R["firmware_initial_finger_data_varies_above_180"] = (
     "DEMO_HIGH_BPM_PATTERN[] = {\n    184" in dataset_source and
-    "DEMO_HIGH_BPM_PATTERN[second % DEMO_HIGH_BPM_PATTERN_LENGTH]" in dataset_source and
+    "DEMO_HR_HIGH_SECONDS = 3UL * 60UL" in dataset_source and
+    "SIM_TEST_EVENT_HIGH_MS = 3UL * 60UL * 1000UL" in dataset_source and
+    "DEMO_HIGH_BPM_PATTERN[elapsedSeconds % DEMO_HIGH_BPM_PATTERN_LENGTH]" in dataset_source and
     "TEST_EVENT_BPM_PATTERN[second % TEST_EVENT_BPM_PATTERN_LENGTH]" in dataset_source
 )
 R["firmware_lcd_waits_for_finger_then_shows_zero_without_contact"] = (
@@ -430,13 +455,15 @@ ACK = '{"command":"ACK"}'
 R["ack_offline_503"] = post("/api/v1/commands", ACK)[0]
 w._serial = FakeSerial()
 R["ack_ok_202"] = post("/api/v1/commands", ACK)[0]
+SIM_EVENT = '{"command":"SIM_EVENT"}'
+R["sim_event_ok_202"] = post("/api/v1/commands", SIM_EVENT)[0]
 R["text_plain_415"] = post("/api/v1/commands", ACK, {"Content-Type": "text/plain"})[0]
 R["origin_403"] = post("/api/v1/commands", ACK, {"Origin": "http://evil"})[0]
 R["bad_host_403"] = post("/api/v1/commands", ACK, {"Host": "evil.example"})[0]
 R["other_command_400"] = post("/api/v1/commands", '{"command":"MSG_SENT"}')[0]
 R["oversize_400"] = post("/api/v1/commands", '{"command":"ACK","x":"' + "a" * 5000 + '"}')[0]
 R["nan_400"] = post("/api/v1/commands", '{"command":NaN}')[0]
-R["ack_writes_expect_1"] = len(w._serial.written)
+R["ack_and_sim_event_writes_expect_2"] = len(w._serial.written)
 s, c = post("/nope", ACK); c.request("GET", "/healthz"); health_response = c.getresponse(); health_response.read()
 R["keepalive_after_error"] = (s, health_response.status); c.close()
 c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
@@ -470,7 +497,7 @@ checks = {
     "MPU samples are checked before motion processing": R["firmware_checks_full_accel_register_read"],
     "MPU uses raw Wire initialization and address fallback": R["firmware_raw_wire_mpu_init_supports_both_addresses"],
     "clean BPM history reset stays non-recursive": R["firmware_bpm_history_reset_is_not_recursive"],
-    "MPU loss reports offline status without bypassing the ACK flow": R["firmware_imu_fault_does_not_bypass_patient_acknowledgement"],
+    "MPU loss reports offline status without bypassing the ACK flow": R["firmware_imu_fault_reports_loss_without_bypassing_acknowledgement"],
     "pulse initialization and live signal are reported separately": R["firmware_pulse_health_has_live_and_init_fields"],
     "event workflow state remains visible during IMU loss": R["firmware_workflow_state_survives_imu_loss"],
     "late ACK cannot suppress an overdue caregiver message": R["firmware_ack_deadline_checked_before_ack_clear"],
@@ -510,7 +537,7 @@ checks = {
     "oversized serial frame discarded and recovery succeeds": R["oversized_serial_line_counted"] and R["oversized_serial_line_discarded"] and R["valid_line_after_oversize"],
     "freshness and offline readings": R["freshness_LIVE_STALE_OFFLINE"] == ("LIVE", "STALE", None, None, "OFFLINE", None, None),
     "serial reconnect emits errors and accepts ACK": R["ack_after_reconnect"] is True and R["open_fail_events"] == ["Serial open failed (OSError)."] and R["connection_events"] == ["CONNECTED", "DISCONNECTED", "CONNECTED", "DISCONNECTED"],
-    "HTTP ACK statuses and rejections": (R["ack_offline_503"], R["ack_ok_202"], R["text_plain_415"], R["origin_403"], R["bad_host_403"], R["other_command_400"], R["oversize_400"], R["nan_400"], R["ack_writes_expect_1"]) == (503, 202, 415, 403, 403, 400, 400, 400, 1),
+    "HTTP ACK and SIM_EVENT commands are accepted and invalid commands are rejected": (R["ack_offline_503"], R["ack_ok_202"], R["sim_event_ok_202"], R["text_plain_415"], R["origin_403"], R["bad_host_403"], R["other_command_400"], R["oversize_400"], R["nan_400"], R["ack_and_sim_event_writes_expect_2"]) == (503, 202, 202, 415, 403, 403, 400, 400, 400, 2),
     "rejected request closes cleanly": R["keepalive_after_error"] == (404, 200),
     "event query validation and clamping": [R["events?" + q] for q in ("after=x", "limit=abc", "after=-5&limit=0", "limit=999999")] == [400, 400, 200, 200],
     "ACK write is not blocked by a serial read": R["ack_latency_s_during_blocking_read"] < 0.5,

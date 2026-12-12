@@ -325,9 +325,9 @@ static void requestSimulationRepeatMessage() {
   simulationCallPending = false;
   markSimulatedRepeatCallRequested(simulatedHrAlertState);
   emitSimulatedAction("CAREGIVER_MESSAGE_REQUEST");
-  strncpy(caregiverStatus, "CALL REQUESTED", sizeof(caregiverStatus) - 1);
+  strncpy(caregiverStatus, "MSG REQUESTED", sizeof(caregiverStatus) - 1);
   caregiverStatus[sizeof(caregiverStatus) - 1] = '\0';
-  setLcdNotice("CALL REQUESTED");
+  setLcdNotice("MSG REQUESTED");
 }
 
 static void serviceSimulatedHeartRate(uint32_t now) {
@@ -355,7 +355,7 @@ static void serviceSimulatedHeartRate(uint32_t now) {
     const uint32_t testEventAge = elapsedMs(now, simulationTestEventStartedAtMs);
     sample = simulatedTestEventSample(testEventAge);
     if (testEventAge >= SIM_TEST_EVENT_DURATION_MS) simulationTestEventActive = false;
-  } else if (simulationAckForcedNormal || simulationInitialEventPlayed) {
+  } else if (simulationAckForcedNormal) {
     sample = {76, DemoHrPhase::BASELINE, false};
   } else {
     sample = demoHrSampleAt(elapsedSeconds);
@@ -575,10 +575,10 @@ static void processHostCommand(char *command, uint32_t now) {
     }
   } else if (strcmp(command, "DEMO_FAST") == 0) {
     emitAction("DEMO_TIMERS_FIXED");
-    setLcdNotice("ACK 6S / CALL 3M");
+    setLcdNotice("ACK 6S / MSG 3M");
   } else if (strcmp(command, "DEMO_5M") == 0) {
     emitAction("DEMO_TIMERS_FIXED");
-    setLcdNotice("ACK 6S / CALL 3M");
+    setLcdNotice("ACK 6S / MSG 3M");
   } else if (strcmp(command, "MSG_SENT") == 0) {
     strncpy(caregiverStatus, "MSG SENT", sizeof(caregiverStatus) - 1);
     caregiverStatus[sizeof(caregiverStatus) - 1] = '\0';
@@ -750,10 +750,11 @@ static void markMpuLost(uint32_t now) {
   lastMpuRetryMs = now;
   resetMotionFilter();
   emitAction("MPU6050_LOST");
+  if (movementEventActive) emitAction("CAREGIVER_SENSOR_FAULT_REQUEST");
   setLcdNotice("MPU OFFLINE");
 
   // Keep the movement event open: missing IMU samples cannot prove it calmed.
-  // The fault remains visible locally and cannot bypass the explicit ACK timer.
+  // A one-shot caregiver request reports lost monitoring during active movement.
 }
 
 static void updateAccelerometer(uint32_t now) {
@@ -899,6 +900,17 @@ static void emitTelemetry(uint32_t now, bool hrValid) {
   } else {
     Serial.print(0);
   }
+  Serial.print(",\"sim_ack_pending\":");
+  Serial.print(simulationAckPending ? "true" : "false");
+  Serial.print(",\"sim_ack_remaining_ms\":");
+  if (simulationAckPending) {
+    const uint32_t ackElapsed = elapsedMs(now, simulationAckStartedAtMs);
+    Serial.print(ackElapsed >= SIM_ALERT_ACK_WINDOW_MS
+                     ? 0
+                     : SIM_ALERT_ACK_WINDOW_MS - ackElapsed);
+  } else {
+    Serial.print(0);
+  }
   Serial.print(",\"hr_status\":\"");
   Serial.print(bpmStatus);
   Serial.print("\",\"ppg_raw\":");
@@ -966,8 +978,7 @@ static void updateLcd(uint32_t now, bool hrValid) {
     const uint32_t elapsed = elapsedMs(now, simulationAckStartedAtMs);
     const uint32_t left = elapsed >= SIM_ALERT_ACK_WINDOW_MS
                               ? 0 : SIM_ALERT_ACK_WINDOW_MS - elapsed;
-    snprintf(line1, sizeof(line1),
-             simulationCallPending ? "ACK CALL %02lus" : "ACK MSG %02lus",
+    snprintf(line1, sizeof(line1), "ACK MSG %02lus",
              static_cast<unsigned long>((left + 999) / 1000));
   } else if (showAckCooldownOnLcd &&
              elapsedMs(now, lastPatientAckAtMs) < 5000 &&
@@ -976,7 +987,7 @@ static void updateLcd(uint32_t now, bool hrValid) {
                                              STANDARD_REPEAT_EVENT_WINDOW_MS)) {
     const uint32_t remaining = STANDARD_REPEAT_EVENT_WINDOW_MS -
         elapsedMs(now, simulatedHrAlertState.lastCalmMs);
-    snprintf(line1, sizeof(line1), "CALL IN %02lu:%02lu",
+    snprintf(line1, sizeof(line1), "MSG IN %02lu:%02lu",
              static_cast<unsigned long>((remaining / 1000) / 60),
              static_cast<unsigned long>((remaining / 1000) % 60));
   } else if (lcdNotice[0] && static_cast<int32_t>(lcdNoticeUntilMs - now) > 0) {
@@ -1003,12 +1014,12 @@ static void updateLcd(uint32_t now, bool hrValid) {
                                         STANDARD_REPEAT_EVENT_WINDOW_MS)) {
       const uint32_t remaining = STANDARD_REPEAT_EVENT_WINDOW_MS -
           elapsedMs(now, simulatedHrAlertState.lastCalmMs);
-      snprintf(pages[pageCount++], sizeof(pages[0]), "CALL IN %02lu:%02lu",
+      snprintf(pages[pageCount++], sizeof(pages[0]), "MSG IN %02lu:%02lu",
                static_cast<unsigned long>((remaining / 1000) / 60),
                static_cast<unsigned long>((remaining / 1000) % 60));
     } else if (simulatedHrAlertState.haveLastCalm &&
                !simulatedHrAlertState.repeatCallRequested) {
-      snprintf(pages[pageCount++], sizeof(pages[0]), "CALL READY");
+      snprintf(pages[pageCount++], sizeof(pages[0]), "MSG READY");
     }
     if (caregiverStatus[0])
       snprintf(pages[pageCount++], sizeof(pages[0]), "%s", caregiverStatus);

@@ -1,10 +1,12 @@
 # Local credentials
 .env
+.streamlit/secrets.toml
 
 # Python cache
 __pycache__/
 *.py[cod]
 .venv/
+.venv*/
 venv/
 
 # Arduino/ESP32 compile outputs and local verification staging
@@ -13,3 +15,6 @@ build/
 
 # Generated local test executable
 /pulse_signal_quality_sim.exe
+
+# Dashboard chart cache generated at runtime
+/static/live_chart_data.json

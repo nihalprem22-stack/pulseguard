@@ -459,7 +459,7 @@ class SerialWorker(threading.Thread):
 
     def write_command(self, command: str) -> bool:
         if command not in {
-            "ACK", "MSG_SENT", "MSG_FAILED", "CALL_SENT", "CALL_FAILED",
+            "ACK", "SIM_EVENT", "MSG_SENT", "MSG_FAILED", "CALL_SENT", "CALL_FAILED",
             "MSG_OFFLINE", "CALL_OFFLINE",
         }:
             return False
@@ -668,19 +668,25 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
             self._send_json(400, {"error": "Body must be a small JSON object."})
             return
-        if not isinstance(payload, dict) or payload.get("command") != "ACK":
-            self._send_json(400, {"error": "Only the ACK command is accepted."})
+        command = payload.get("command") if isinstance(payload, dict) else None
+        if command not in {"ACK", "SIM_EVENT"}:
+            self._send_json(400, {"error": "Only ACK and SIM_EVENT commands are accepted."})
             return
-        if not self.server.serial_worker.write_command("ACK"):
-            self._send_json(503, {"error": "The device is offline; ACK was not sent."})
+        if not self.server.serial_worker.write_command(command):
+            self._send_json(503, {"error": f"The device is offline; {command} was not sent."})
             return
         self.close_connection = False
+        detail = (
+            "Sent to the device; watch the event feed for PATIENT_ACK confirmation."
+            if command == "ACK"
+            else "Repeat-test command sent; firmware will accept it only when its cooldown and finger-contact checks pass."
+        )
         self._send_json(
             202,
             {
                 "status": "QUEUED",
-                "command": "ACK",
-                "detail": "Sent to the device; watch the event feed for PATIENT_ACK confirmation.",
+                "command": command,
+                "detail": detail,
             },
         )
 
